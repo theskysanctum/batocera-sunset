@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -33,7 +34,7 @@ CHUNK_SIZE = 64 * 1024
 GITHUB_API = "https://api.github.com"
 GITHUB_CODELOAD = "https://codeload.github.com"
 DEFAULT_CATEGORY = "Other"
-BUILTIN_CATEGORY_ORDER = ("Discs & Drives", "Themes")
+BUILTIN_CATEGORY_ORDER = ("Discs & Drives", "Themes", "Game Downloads")
 
 # SkyDisc is installed straight from its GitHub archive. Its own install.sh is
 # not used.
@@ -45,6 +46,27 @@ XISO_URL = (
     "build-202609111233/extract-xiso_Linux.zip"
 )
 XISO_SHA256 = "c4b9fbf86b57c74d07fb643522740ae82034d8280ccde24528752cd1cb0b798d"
+# RGSX is installed from its official release ZIP. Sunset unpacks only the
+# ports/ folder and merges it into the user's ports folder.
+RGSX_URL = (
+    "https://github.com/RetroGameSets/RGSX/releases/latest/download/"
+    "RGSX_full_latest.zip"
+)
+RGSX_GAMELIST_PATHS = ("./RGSX/RGSX.sh", "./RGSX.sh")
+RGSX_GAMELIST_FIELDS = {
+    "path": "./RGSX/RGSX.sh",
+    "name": "RGSX",
+    "desc": "Retro Games Sets X - Games Downloader",
+    "image": "./images/RGSX.png",
+    "video": "./videos/RGSX.mp4",
+    "marquee": "./images/RGSX.png",
+    "thumbnail": "./images/RGSX.png",
+    "fanart": "./images/RGSX.png",
+    "rating": "1",
+    "releasedate": "20250620T165718",
+    "developer": "RetroGameSets.fr",
+    "genre": "Various / Utilities",
+}
 BATOCERA_SERVICES = "/usr/bin/batocera-services"
 SKYDISC_MEDIA_DIR = "/media"
 THEMES_DIR = "/usr/share/emulationstation/themes"
@@ -109,6 +131,24 @@ BUILTIN_ADDONS: tuple[Addon, ...] = (
         done_message=(
             "Restart EmulationStation, or pick Night Sky in "
             "User Interface Settings > Theme Set."
+        ),
+    ),
+    Addon(
+        key="rgsx",
+        name="RGSX",
+        tag="Game and BIOS downloader",
+        description=(
+            "Download games and BIOS files for Batocera from the Ports menu. "
+            "Adds the RGSX port."
+        ),
+        category="Game Downloads",
+        kind="rgsx",
+        target=RGSX_URL,
+        installed_paths=("roms/ports/RGSX/RGSX.sh",),
+        done_title="RGSX installed",
+        done_message=(
+            "Restart EmulationStation, or update the Ports game list if "
+            "RGSX does not show."
         ),
     ),
 )
@@ -1030,6 +1070,223 @@ def install_nightsky(
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _rgsx_url() -> str:
+    override = os.environ.get("SUNSET_RGSX_URL", "").strip()
+    return override or RGSX_URL
+
+
+def _drop_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _rgsx_port_files(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    """Check the RGSX release ZIP and return the ports/ files to unpack."""
+    files: list[zipfile.ZipInfo] = []
+    names = set()
+    for info in zf.infolist():
+        name = info.filename
+        if not name:
+            continue
+        if name.startswith("/") or "\\" in name or ".." in Path(name).parts:
+            raise InstallError(f"The RGSX ZIP file has an unsafe path: {name}")
+        mode = info.external_attr >> 16
+        file_type = stat.S_IFMT(mode)
+        if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+            raise InstallError(
+                f"The RGSX ZIP file has an unsupported entry: {name}"
+            )
+        if not name.startswith("ports/") or info.is_dir():
+            continue
+        if name == "ports/gamelist.xml":
+            continue
+        files.append(info)
+        names.add(name)
+    if "ports/RGSX/RGSX.sh" not in names:
+        raise InstallError("The RGSX ZIP file has no ports/RGSX/RGSX.sh.")
+    return files
+
+
+def _unpack_rgsx(
+    zf: zipfile.ZipFile, files: list[zipfile.ZipInfo], staging: Path,
+    progress: Progress | None,
+) -> None:
+    total = len(files) or None
+    if progress:
+        progress("Unpacking RGSX...", 0, total)
+    staging_root = staging.resolve()
+    for done, info in enumerate(files, 1):
+        dest = staging / info.filename
+        if staging_root not in dest.resolve().parents:
+            raise InstallError(f"The RGSX ZIP file has an unsafe path: {info.filename}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info) as src, dest.open("wb") as out:
+            shutil.copyfileobj(src, out)
+        os.chmod(dest, 0o755 if info.filename.endswith(".sh") else 0o644)
+        if progress:
+            progress("Unpacking RGSX...", done, total)
+    for folder in [staging, *(p for p in staging.rglob("*") if p.is_dir())]:
+        os.chmod(folder, 0o755)
+
+
+def _merge_rgsx_ports(staging_ports: Path, ports: Path) -> None:
+    """Merge the unpacked ports/ tree into ports; the RGSX folder is separate."""
+    for child in sorted(staging_ports.iterdir()):
+        if child.name == "RGSX":
+            continue
+        if child.is_dir():
+            for src in sorted(child.rglob("*")):
+                dest = ports / src.relative_to(staging_ports)
+                if src.is_dir():
+                    if dest.exists() and (dest.is_symlink() or not dest.is_dir()):
+                        raise InstallError(
+                            f"Cannot replace {dest} with a folder."
+                        )
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                if dest.is_dir() and not dest.is_symlink():
+                    raise InstallError(f"Cannot replace folder {dest} with a file.")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, dest)
+        else:
+            dest = ports / child.name
+            if dest.is_dir() and not dest.is_symlink():
+                raise InstallError(f"Cannot replace folder {dest} with a file.")
+            os.replace(child, dest)
+
+
+def _update_rgsx_gamelist(userdata: Path) -> None:
+    """Add or update the RGSX entry in the Ports gamelist, keeping other entries."""
+    path = userdata / "roms/ports/gamelist.xml"
+    if path.exists() and not path.is_file():
+        log_message(userdata, f"RGSX: warning: {path} is not a file; it was left unchanged.")
+        return
+    try:
+        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        if path.is_file() and path.stat().st_size > 0:
+            tree = ET.parse(path, parser=parser)
+            root = tree.getroot()
+            if root.tag != "gameList":
+                raise ValueError("root tag is not gameList")
+        else:
+            root = ET.Element("gameList")
+            tree = ET.ElementTree(root)
+    except (OSError, ET.ParseError, ValueError) as exc:
+        log_message(
+            userdata,
+            f"RGSX: warning: {path} is not valid XML ({exc}); it was left unchanged.",
+        )
+        return
+    games = root.findall("game")
+    mine = [
+        game for game in games
+        if (game.findtext("path") or "").strip() in RGSX_GAMELIST_PATHS
+    ]
+    if mine:
+        game = mine[0]
+        for other in mine[1:]:
+            root.remove(other)
+    else:
+        game = ET.SubElement(root, "game")
+    for tag, value in RGSX_GAMELIST_FIELDS.items():
+        find = game.find(tag)
+        if find is None:
+            find = ET.SubElement(game, tag)
+        find.text = value
+    try:
+        ET.indent(tree, space="  ")
+    except AttributeError:
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tree.write(tmp, encoding="UTF-8", xml_declaration=True)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+        log_message(userdata, f"RGSX: gamelist entry updated ({path}).")
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        log_message(userdata, f"RGSX: warning: cannot write {path}: {exc}")
+
+
+def install_rgsx(userdata: str | Path, progress: Progress | None = None) -> None:
+    """Download the RGSX release ZIP and merge its ports/ folder into userdata."""
+    userdata = Path(userdata)
+    ports = userdata / "roms" / "ports"
+    target = ports / "RGSX"
+    staging = ports / ".rgsx-staging"
+    backup = ports / ".rgsx-old"
+    work = Path(tempfile.mkdtemp(prefix="sunset-rgsx-"))
+    zip_path = work / "RGSX_full_latest.zip"
+    url = _rgsx_url()
+    try:
+        try:
+            download_file(url, zip_path, progress, "Downloading RGSX...")
+        except InstallError as exc:
+            raise InstallError(f"Cannot download RGSX: {exc}") from exc
+        try:
+            zf = zipfile.ZipFile(zip_path)
+        except zipfile.BadZipFile as exc:
+            raise InstallError("The RGSX download is not a valid ZIP file.") from exc
+        with zf:
+            files = _rgsx_port_files(zf)
+            try:
+                ports.mkdir(parents=True, exist_ok=True)
+                _drop_path(staging)
+                _drop_path(backup)
+                staging.mkdir(parents=True)
+                try:
+                    _unpack_rgsx(zf, files, staging, progress)
+                    staging_ports = staging / "ports"
+                    new_rgsx = staging_ports / "RGSX"
+                    if not (new_rgsx / "RGSX.sh").is_file():
+                        raise InstallError("The RGSX ZIP file did not unpack correctly.")
+                    if progress:
+                        progress("Installing RGSX files...", 0, None)
+                    had_old = target.exists() or target.is_symlink()
+                    if had_old:
+                        target.rename(backup)
+                    try:
+                        _merge_rgsx_ports(staging_ports, ports)
+                        new_rgsx.rename(target)
+                        if not (target / "RGSX.sh").is_file():
+                            raise InstallError(
+                                "The RGSX files were not found after the install."
+                            )
+                    except (OSError, InstallError) as exc:
+                        if had_old and (backup.exists() or backup.is_symlink()):
+                            if target.exists() or target.is_symlink():
+                                _drop_path(target)
+                            try:
+                                backup.rename(target)
+                            except OSError:
+                                pass
+                        if isinstance(exc, InstallError):
+                            raise
+                        raise InstallError(
+                            f"Cannot write the RGSX files into {ports}: {exc}"
+                        ) from exc
+                    _drop_path(backup)
+                except zipfile.BadZipFile as exc:
+                    raise InstallError("The RGSX ZIP file is damaged.") from exc
+                except InstallError:
+                    raise
+                except OSError as exc:
+                    raise InstallError(
+                        f"Cannot write the RGSX files into {ports}: {exc}"
+                    ) from exc
+            finally:
+                _drop_path(staging)
+        _update_rgsx_gamelist(userdata)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _repo_archive_url(repo: str, branch: str) -> str:
     encoded = urllib.parse.quote(branch, safe="/")
     return f"{_codeload_base()}/{repo}/tar.gz/refs/heads/{encoded}"
@@ -1152,6 +1409,8 @@ def run_install(
         install_skydisc(userdata, progress)
     elif addon.kind == "nightsky":
         install_nightsky(userdata, base_url, progress)
+    elif addon.kind == "rgsx":
+        install_rgsx(userdata, progress)
     elif addon.kind == "github":
         install_github(addon, userdata, progress)
     else:

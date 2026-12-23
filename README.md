@@ -22,9 +22,9 @@ Sunset uses the same parts as the Night Sky theme:
 - **Selection:** the gold to orange to pink gradient bar, with night text.
 - **Panels:** dark glass fill with alpha F2, a light line border and round
   corners. Dialog titles use DM Sans Bold in cyan, like the theme menus.
-- **Icons:** pixel icons for SkyDisc and Night Sky, and a warm pixel spark for
-  the Sunset name and GitHub repo add-ons. The spark is the shape of the
-  Night Sky wordmark spark.
+- **Icons:** pixel icons for SkyDisc, Night Sky and RGSX, and a warm pixel
+  spark for the Sunset name and GitHub repo add-ons. The spark is the shape
+  of the Night Sky wordmark spark.
 - **Help bar:** cyan key chips with light uppercase labels.
 
 The Ports list image is made from the same background, icons, fonts and
@@ -36,9 +36,18 @@ palette.
 | --- | --- | --- | --- |
 | **Discs & Drives** | **SkyDisc** | Disc loader and disc builder. Adds the SkyDisc system, a drive scanner, a disc builder and the Xbox ISO tool `extract-xiso`. | `https://github.com/theskysanctum/batocera-skydisc` (GitHub archive) |
 | **Themes** | **Night Sky** | A dark theme for Batocera 44: game wheel on a pixel gradient, clean game list, themed menus and 261 platform logos. | `https://theskysanctum.com/batocera/night-sky/night-sky.zip` |
+| **Game Downloads** | **RGSX** | Retro Games Sets X: a ROM and BIOS downloader for Batocera. Adds the RGSX port to the Ports menu. | `https://github.com/RetroGameSets/RGSX/releases/latest/download/RGSX_full_latest.zip` |
 
 SkyDisc does not use an installer script. Sunset downloads the SkyDisc archive
 from GitHub, unpacks it and copies the overlay itself.
+
+RGSX is installed from its official release ZIP. Sunset unpacks only the
+`ports/` folder (the `windows/` folder in the ZIP is ignored), merges it into
+`<userdata>/roms/ports` and keeps your other ports and images. It sets `.sh`
+files executable, replaces the `RGSX` folder on update, and adds or updates an
+RGSX entry in `<userdata>/roms/ports/gamelist.xml` while keeping other entries
+and comments. If that gamelist is not valid XML, Sunset leaves it alone and
+logs a warning.
 
 Built-in categories show first in the order above. Other categories show after
 them, sorted by name. A category with no add-ons is not shown.
@@ -48,6 +57,7 @@ After an install, Sunset sets the badge:
 - **SkyDisc** is installed when `system/skydisc/bin/skydisc-scan` and
   `system/configs/emulationstation/es_systems_skydisc.cfg` exist.
 - **Night Sky** is installed when `themes/Night Sky/theme.xml` exists.
+- **RGSX** is installed when `roms/ports/RGSX/RGSX.sh` exists.
 - A **GitHub repo** is installed when its install marker file exists at
   `system/sunset/installed/<owner>__<repo>.installed`.
 
@@ -62,7 +72,8 @@ python3 /userdata/roms/ports/.data/sunset/sunset_ui.py \
 
 `https://github.com/owner/repo` and a `.git` suffix also work. Without
 `--category`, the repo goes into **Other**. If the category name matches a
-built-in category (`Themes`, `Discs & Drives`), the repo joins that category.
+built-in category (`Themes`, `Discs & Drives`, `Game Downloads`), the repo joins
+that category.
 Any other name makes a new category.
 
 Sunset asks the GitHub API for the repo name, description and default branch,
@@ -250,7 +261,8 @@ The port launcher passes on any arguments it gets. For tests and mirrors,
 `SUNSET_GITHUB_API` and `SUNSET_GITHUB_CODELOAD` can point at other GitHub API
 and archive base URLs. SkyDisc uses `SUNSET_SKYDISC_ARCHIVE_URL` if set (else
 the SkyDisc repo archive under `SUNSET_GITHUB_CODELOAD`). The Xbox ISO tool uses
-`SUNSET_XISO_URL` and `SUNSET_XISO_SHA256`; `SUNSET_SKIP_XISO=1` skips it. The
+`SUNSET_XISO_URL` and `SUNSET_XISO_SHA256`; `SUNSET_SKIP_XISO=1` skips it.
+RGSX uses `SUNSET_RGSX_URL` if set (else the official RGSX release URL). The
 SkyDisc logo step reads `SUNSET_THEMES_DIR` for the Batocera built-in themes
 folder. For tests, `SUNSET_BATOCERA_SERVICES`, `SUNSET_ES_URL` and
 `SUNSET_MEDIA_DIR` point at a fake service command, a fake EmulationStation
@@ -267,6 +279,14 @@ and a fake media folder.
 - A GitHub archive (repo add-ons and the SkyDisc archive) is rejected if any
   path is absolute or has `..`, or if it has anything other than regular files
   and folders (links, devices and so on are rejected).
+- The RGSX ZIP is checked the same way: absolute paths, `..` paths and links
+  or other special entries are rejected before anything is written. Only files
+  under `ports/` are unpacked; `windows/`, other top-level files and any
+  `ports/gamelist.xml` in the ZIP are skipped. The ZIP must contain
+  `ports/RGSX/RGSX.sh`. Sunset unpacks into a staging folder and replaces the
+  `RGSX` folder only when the unpack works. A failed update keeps the old RGSX
+  files. Other ports, images and videos stay, and the RGSX gamelist entry uses
+  `./RGSX/RGSX.sh`, `./images/RGSX.png` and `./videos/RGSX.mp4`.
 - SkyDisc is installed from its GitHub archive with no installer script.
   Sunset checks the archive has the expected overlay files, runs the old BIOS
   cleanup helper if one is there, replaces `<userdata>/system/skydisc`, copies
@@ -316,9 +336,9 @@ The UI fonts are under the SIL Open Font License (see `fonts/OFL-*.txt`).
 
 Tests run on Linux (WSL is fine) with Python 3 and pygame, using a dummy SDL
 video driver. They start a local HTTP server with a fake SkyDisc archive and
-`extract-xiso` ZIP, a small theme ZIP, a Sunset archive for the piped
-installer, and a fake GitHub API and archive server, so they do not need the
-internet.
+`extract-xiso` ZIP, a small theme ZIP, an RGSX release ZIP, a Sunset archive
+for the piped installer, and a fake GitHub API and archive server, so they do
+not need the internet.
 
 ```sh
 python3 -m unittest discover -s tests -v
@@ -326,9 +346,17 @@ python3 -m unittest discover -s tests -v
 
 The tests cover:
 
-- core: both built-in installs, progress callbacks, updates, bad HTTP status,
+- core: all built-in installs, progress callbacks, updates, bad HTTP status,
   unreachable server, bad ZIP files, ZIP-slip paths, failed update keeps the
   old theme, unknown add-on, SkyDisc removal
+- RGSX install: download of the official release URL, unpack of only
+  `ports/` (not `windows/`), file and folder modes, merge into
+  `<userdata>/roms/ports` with other ports, images and videos kept, gamelist
+  entry added or updated with comments and other entries kept, ZIP gamelist
+  skipped, new gamelist created, invalid gamelist left alone, update replaces
+  the `RGSX` folder without duplicate entries, failed update keeps the old
+  install, and bad archives (HTTP error, not a ZIP, unsafe path, link,
+  missing `RGSX.sh`) rejected before any files are written
 - SkyDisc direct install: archive download without any `install.sh` request,
   file copy and modes, old files replaced, BIOS cleanup helper, system theme
   logo from a fake Carbon theme, custom theme left alone, service stop, enable
@@ -349,15 +377,16 @@ The tests cover:
   download error and bad archive, port launcher starts the app, CLI
   `--add-repo`, `--remove-repo` and `--remove-addon`
 - UI: category headers, keyboard, gamepad hat/axis/buttons, mouse, scrolling
-  with mouse wheel and keyboard, installing a repo card, busy state ignores
-  input, done and error dialogs, badges refresh after install, SkyDisc removal
-  with the Remove button and confirmation dialog, keyboard Delete and gamepad
-  X, cancel with keys, gamepad and mouse, remove error dialog
+  with mouse wheel and keyboard, installing a repo card and the RGSX card,
+  busy state ignores input, done and error dialogs, badges refresh after
+  install, SkyDisc removal with the Remove button and confirmation dialog,
+  keyboard Delete and gamepad X, cancel with keys, gamepad and mouse, remove
+  error dialog
 
 ## What was checked
 
 - `sh -n` and `bash -n` on the shell scripts, `py_compile` on the Python files.
-- The test suite above (61 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
+- The test suite above (67 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
   dummy video driver.
 - A fullscreen run under Xvfb (1280x720 screen, X11 video driver) with
   `xdotool` key and mouse input. The Sunset window opened at 1280x720+0+0 and
@@ -389,6 +418,13 @@ The tests cover:
   installed Sunset copy: output `Removed SkyDisc.`, and the SkyDisc files,
   service file, system config and `roms/skydisc` folder were gone. Off
   Batocera the service step was skipped.
+- The real RGSX release ZIP (`v2.7.2.0`, `RGSX_full_latest.zip`) downloaded
+  from the official URL, then installed into a test userdata on WSL: 318 files
+  unpacked under `roms/ports` in about 2 seconds, `RGSX/RGSX.sh` mode 755,
+  `images/RGSX.png` and `videos/RGSX.mp4` in place, `windows/` not extracted,
+  existing Sunset port and image kept, `gamelist.xml` got the RGSX entry next
+  to Sunset, and a second install removed a stale file from `RGSX/` without a
+  duplicate gamelist entry.
 - The piped installer (`sh -s -- --userdata DIR`) against a local archive
   server, including piped uninstall, download error and bad archive.
 

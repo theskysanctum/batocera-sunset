@@ -76,6 +76,33 @@ def make_xiso_zip(binary=XISO_BINARY, license_text=XISO_LICENSE):
 
 XISO_ZIP = make_xiso_zip()
 
+RGSX_FILES = {
+    "ports/RGSX/RGSX.sh": b"#!/bin/bash\necho rgsx\n",
+    "ports/RGSX/__main__.py": b"print('rgsx')\n",
+    "ports/RGSX/assets/logo.txt": b"logo\n",
+    "ports/images/RGSX.png": b"PNG image data\n",
+    "ports/videos/RGSX.mp4": b"MP4 video data\n",
+    "windows/RGSX Retrobat.bat": b"@echo off\n",
+    "windows/python.zip": b"zip\n",
+}
+
+
+def make_rgsx_zip(extra=None, drop=(), links=None):
+    content = dict(RGSX_FILES)
+    if extra:
+        content.update(extra)
+    for name in drop:
+        content.pop(name, None)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in content.items():
+            zf.writestr(name, data)
+        for name, target in (links or {}).items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, target)
+    return buffer.getvalue()
+
 
 def make_sunset_archive():
     buffer = io.BytesIO()
@@ -228,6 +255,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/slip/batocera/night-sky/night-sky.zip":
             body = make_theme_zip({"Night Sky/../../evil.txt": b"bad"})
             self._send(200, body, "application/zip")
+        elif path == "/rgsx/RGSX_full_latest.zip":
+            self._send(200, make_rgsx_zip(), "application/zip")
+        elif path == "/rgsx/extra.zip":
+            self._send(200, make_rgsx_zip(extra={
+                "ports/gamelist.xml": b"<gameList><game><path>./mine.sh</path></game></gameList>",
+                "README.md": b"readme\n",
+            }), "application/zip")
+        elif path == "/rgsx/bad.zip":
+            self._send(200, b"not a zip at all", "application/zip")
+        elif path == "/rgsx/slip.zip":
+            self._send(200, make_rgsx_zip(extra={"ports/../../evil.txt": b"bad"}), "application/zip")
+        elif path == "/rgsx/link.zip":
+            self._send(200, make_rgsx_zip(links={"ports/RGSX/evil": "/etc/passwd"}), "application/zip")
+        elif path == "/rgsx/missing-port.zip":
+            self._send(200, make_rgsx_zip(drop=("ports/RGSX/RGSX.sh",)), "application/zip")
         elif path == "/skydisc/no-overlay.tar.gz":
             self._send(200, make_tar_gz(SKYDISC_TOP, {"README.md": "# no overlay\n"}), "application/gzip")
         elif path == "/skydisc/missing-file.tar.gz":
@@ -305,6 +347,7 @@ class ServerCase(unittest.TestCase):
             "SUNSET_SKYDISC_ARCHIVE_URL", "SUNSET_XISO_URL", "SUNSET_XISO_SHA256",
             "SUNSET_SKIP_XISO", "SUNSET_THEMES_DIR", "SUNSET_BATOCERA_SERVICES",
             "SUNSET_ES_URL", "SUNSET_ARCHIVE_URL", "SUNSET_MEDIA_DIR",
+            "SUNSET_RGSX_URL",
         ):
             os.environ.pop(name, None)
 
@@ -787,6 +830,175 @@ class CoreTests(ServerCase):
                 core._theme_files(zf)
         self.assertIn("theme.xml", str(ctx.exception))
 
+    def test_rgsx_install_update_and_keeps_other_ports(self):
+        ports = self.userdata / "roms" / "ports"
+        (ports / "images").mkdir(parents=True)
+        (ports / "videos").mkdir()
+        (ports / "Sunset.sh").write_text("#!/bin/sh\necho sunset\n")
+        (ports / "images" / "sunset.png").write_bytes(b"sunset icon")
+        (ports / "videos" / "other.mp4").write_bytes(b"other video")
+        (ports / "gamelist.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<gameList>\n"
+            "  <!-- keep this comment -->\n"
+            "  <game>\n"
+            "    <path>./Sunset.sh</path>\n"
+            "    <name>Sunset</name>\n"
+            "  </game>\n"
+            "</gameList>\n",
+            encoding="utf-8",
+        )
+        events = []
+        os.environ["SUNSET_RGSX_URL"] = self.base_url + "/rgsx/RGSX_full_latest.zip"
+        try:
+            addon = core.run_install(
+                "rgsx", self.userdata, self.base_url,
+                lambda stage, done, total: events.append((stage, done, total)),
+            )
+            self.assertEqual(addon.key, "rgsx")
+            self.assertEqual(addon.name, "RGSX")
+            self.assertTrue(core.is_installed("rgsx", self.userdata))
+            self.assertTrue(core.is_installed(addon, self.userdata))
+            rgsx = ports / "RGSX"
+            for rel in ("RGSX.sh", "__main__.py", "assets/logo.txt"):
+                self.assertTrue((rgsx / rel).is_file(), rel)
+            self.assertEqual(
+                (rgsx / "RGSX.sh").read_bytes(), RGSX_FILES["ports/RGSX/RGSX.sh"]
+            )
+            self.assertEqual(oct(stat.S_IMODE((rgsx / "RGSX.sh").stat().st_mode)), "0o755")
+            self.assertEqual(oct(stat.S_IMODE((rgsx / "__main__.py").stat().st_mode)), "0o644")
+            self.assertEqual(oct(stat.S_IMODE(rgsx.stat().st_mode)), "0o755")
+            self.assertEqual(
+                (ports / "images/RGSX.png").read_bytes(), RGSX_FILES["ports/images/RGSX.png"]
+            )
+            self.assertEqual(
+                oct(stat.S_IMODE((ports / "images/RGSX.png").stat().st_mode)), "0o644"
+            )
+            self.assertEqual(
+                (ports / "videos/RGSX.mp4").read_bytes(), RGSX_FILES["ports/videos/RGSX.mp4"]
+            )
+            # The windows/ folder in the ZIP is not unpacked.
+            self.assertFalse((ports / "windows").exists())
+            self.assertFalse((self.userdata / "roms/windows").exists())
+            self.assertFalse((self.userdata / "windows").exists())
+            # Other ports and their files stay.
+            self.assertTrue((ports / "Sunset.sh").is_file())
+            self.assertEqual((ports / "images/sunset.png").read_bytes(), b"sunset icon")
+            self.assertEqual((ports / "videos/other.mp4").read_bytes(), b"other video")
+            gamelist = ports / "gamelist.xml"
+            root = ET.parse(gamelist).getroot()
+            games = {
+                (game.findtext("path") or "").strip(): game
+                for game in root.findall("game")
+            }
+            self.assertEqual(set(games), {"./Sunset.sh", "./RGSX/RGSX.sh"})
+            entry = games["./RGSX/RGSX.sh"]
+            self.assertEqual(entry.findtext("name"), "RGSX")
+            self.assertEqual(entry.findtext("image"), "./images/RGSX.png")
+            self.assertEqual(entry.findtext("video"), "./videos/RGSX.mp4")
+            self.assertEqual(entry.findtext("developer"), "RetroGameSets.fr")
+            self.assertEqual(entry.findtext("genre"), "Various / Utilities")
+            self.assertEqual(oct(stat.S_IMODE(gamelist.stat().st_mode)), "0o644")
+            self.assertIn("keep this comment", gamelist.read_text(encoding="utf-8"))
+            stages = [event[0] for event in events]
+            for expected in (
+                "Downloading RGSX...", "Unpacking RGSX...", "Installing RGSX files...",
+            ):
+                self.assertIn(expected, stages)
+            self.assertTrue(any(total is None for _, _, total in events))
+            self.assertEqual(Handler.HITS.count("/rgsx/RGSX_full_latest.zip"), 1)
+            log = core.log_path(self.userdata).read_text()
+            self.assertIn("Starting install: RGSX", log)
+            self.assertIn("RGSX: gamelist entry updated", log)
+            self.assertIn("Finished install: RGSX", log)
+            # An update replaces the RGSX folder and does not duplicate the entry.
+            (rgsx / "stale.txt").write_text("old")
+            core.run_install("rgsx", self.userdata, self.base_url)
+            self.assertFalse((rgsx / "stale.txt").exists())
+            self.assertTrue((rgsx / "RGSX.sh").is_file())
+            self.assertTrue((ports / "Sunset.sh").is_file())
+            root = ET.parse(gamelist).getroot()
+            self.assertEqual(len(root.findall("game")), 2)
+            self.assertEqual(
+                sorted(p.name for p in ports.iterdir()),
+                ["RGSX", "Sunset.sh", "gamelist.xml", "images", "videos"],
+            )
+            self.assertFalse((ports / ".rgsx-staging").exists())
+            self.assertFalse((ports / ".rgsx-old").exists())
+        finally:
+            os.environ.pop("SUNSET_RGSX_URL", None)
+
+    def test_rgsx_ignores_zip_gamelist_and_other_folders(self):
+        os.environ["SUNSET_RGSX_URL"] = self.base_url + "/rgsx/extra.zip"
+        try:
+            core.run_install("rgsx", self.userdata, self.base_url)
+        finally:
+            os.environ.pop("SUNSET_RGSX_URL", None)
+        ports = self.userdata / "roms" / "ports"
+        self.assertTrue((ports / "RGSX/RGSX.sh").is_file())
+        self.assertFalse((self.userdata / "roms/README.md").exists())
+        self.assertFalse((ports / "README.md").exists())
+        root = ET.parse(ports / "gamelist.xml").getroot()
+        paths = [(game.findtext("path") or "").strip() for game in root.findall("game")]
+        self.assertEqual(paths, ["./RGSX/RGSX.sh"])
+        self.assertTrue(core.is_installed("rgsx", self.userdata))
+
+    def test_rgsx_rejects_bad_archives(self):
+        cases = (
+            ("/rgsx/missing.zip", "Cannot download RGSX"),
+            ("/rgsx/bad.zip", "not a valid ZIP file"),
+            ("/rgsx/slip.zip", "unsafe path"),
+            ("/rgsx/link.zip", "unsupported entry"),
+            ("/rgsx/missing-port.zip", "no ports/RGSX/RGSX.sh"),
+        )
+        for path, expected in cases:
+            os.environ["SUNSET_RGSX_URL"] = self.base_url + path
+            try:
+                with self.assertRaises(core.InstallError, msg=path) as ctx:
+                    core.run_install("rgsx", self.userdata, self.base_url)
+            finally:
+                os.environ.pop("SUNSET_RGSX_URL", None)
+            self.assertIn(expected, str(ctx.exception), path)
+            self.assertFalse(core.is_installed("rgsx", self.userdata), path)
+            self.assertFalse((self.userdata / "roms/ports").exists(), path)
+        self.assertFalse((self.userdata / "roms/evil.txt").exists())
+        self.assertFalse((self.userdata / "evil.txt").exists())
+
+    def test_rgsx_keeps_old_install_on_failed_update(self):
+        os.environ["SUNSET_RGSX_URL"] = self.base_url + "/rgsx/RGSX_full_latest.zip"
+        try:
+            core.run_install("rgsx", self.userdata, self.base_url)
+            rgsx = self.userdata / "roms/ports/RGSX"
+            (rgsx / "marker.txt").write_text("keep")
+            gamelist_path = self.userdata / "roms/ports/gamelist.xml"
+            before = gamelist_path.read_bytes()
+            for path in ("/rgsx/bad.zip", "/rgsx/slip.zip", "/rgsx/missing-port.zip"):
+                os.environ["SUNSET_RGSX_URL"] = self.base_url + path
+                with self.assertRaises(core.InstallError, msg=path):
+                    core.run_install("rgsx", self.userdata, self.base_url)
+                self.assertEqual((rgsx / "marker.txt").read_text(), "keep")
+                self.assertTrue(core.is_installed("rgsx", self.userdata))
+                self.assertEqual(gamelist_path.read_bytes(), before)
+            self.assertFalse((self.userdata / "roms/ports/.rgsx-staging").exists())
+            self.assertFalse((self.userdata / "roms/ports/.rgsx-old").exists())
+        finally:
+            os.environ.pop("SUNSET_RGSX_URL", None)
+
+    def test_rgsx_leaves_invalid_gamelist_alone(self):
+        ports = self.userdata / "roms" / "ports"
+        ports.mkdir(parents=True)
+        bad = "<gameList><game><path>./broken.sh</path>"
+        (ports / "gamelist.xml").write_text(bad, encoding="utf-8")
+        os.environ["SUNSET_RGSX_URL"] = self.base_url + "/rgsx/RGSX_full_latest.zip"
+        try:
+            core.run_install("rgsx", self.userdata, self.base_url)
+        finally:
+            os.environ.pop("SUNSET_RGSX_URL", None)
+        self.assertEqual((ports / "gamelist.xml").read_text(encoding="utf-8"), bad)
+        self.assertTrue(core.is_installed("rgsx", self.userdata))
+        self.assertFalse((ports / "gamelist.xml.tmp").exists())
+        self.assertIn("is not valid XML", core.log_path(self.userdata).read_text())
+
     def test_http_error_404(self):
         with self.assertRaises(core.InstallError) as ctx:
             core.run_install("nightsky", self.userdata, self.base_url + "/missing")
@@ -803,11 +1015,15 @@ class CoreTests(ServerCase):
 
     def test_builtin_categories(self):
         catalog = core.load_catalog(self.userdata)
-        self.assertEqual([a.key for a in catalog], ["skydisc", "nightsky"])
+        self.assertEqual([a.key for a in catalog], ["skydisc", "nightsky", "rgsx"])
         groups = core.group_addons(catalog)
-        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes"])
+        self.assertEqual(
+            [name for name, _ in groups],
+            ["Discs & Drives", "Themes", "Game Downloads"],
+        )
         self.assertEqual([a.key for a in groups[0][1]], ["skydisc"])
         self.assertEqual([a.key for a in groups[1][1]], ["nightsky"])
+        self.assertEqual([a.key for a in groups[2][1]], ["rgsx"])
 
     def test_parse_repo_spec(self):
         self.assertEqual(core.parse_repo_spec("theskysanctum/batocera-skydisc"),
@@ -828,18 +1044,27 @@ class CoreTests(ServerCase):
         self.assertEqual(addon.description, "A cool theme for tests.")
         self.assertTrue(core.repos_path(self.userdata).is_file())
         groups = core.group_addons(core.load_catalog(self.userdata))
-        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes"])
+        self.assertEqual(
+            [name for name, _ in groups],
+            ["Discs & Drives", "Themes", "Game Downloads"],
+        )
         self.assertEqual([a.key for a in groups[1][1]], ["nightsky", "github:acme/cool-theme"])
         # A new category sorts after the built-in categories.
         core.add_repo(self.userdata, "acme/broken-tool", "Tools")
         groups = core.group_addons(core.load_catalog(self.userdata))
-        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes", "Tools"])
+        self.assertEqual(
+            [name for name, _ in groups],
+            ["Discs & Drives", "Themes", "Game Downloads", "Tools"],
+        )
         # Adding the same repo again moves it and does not make a duplicate.
         moved = core.add_repo(self.userdata, "ACME/COOL-THEME", "Emulation")
         self.assertEqual(moved.category, "Emulation")
         self.assertEqual(moved.name, "Cool Theme")
         groups = core.group_addons(core.load_catalog(self.userdata))
-        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes", "Emulation", "Tools"])
+        self.assertEqual(
+            [name for name, _ in groups],
+            ["Discs & Drives", "Themes", "Game Downloads", "Emulation", "Tools"],
+        )
         self.assertEqual(core.load_repo_records(self.userdata)[0]["category"], "Emulation")
 
     def test_add_repo_without_metadata_uses_master_fallback(self):
@@ -917,7 +1142,10 @@ class CoreTests(ServerCase):
         core.add_repo(self.userdata, "acme/cool-theme", "Themes")
         self.assertTrue(core.remove_repo(self.userdata, "acme/cool-theme"))
         self.assertEqual(core.load_repo_records(self.userdata), [])
-        self.assertEqual([a.key for a in core.load_catalog(self.userdata)], ["skydisc", "nightsky"])
+        self.assertEqual(
+            [a.key for a in core.load_catalog(self.userdata)],
+            ["skydisc", "nightsky", "rgsx"],
+        )
         self.assertFalse(core.remove_repo(self.userdata, "acme/cool-theme"))
 
     def test_corrupt_repos_file_is_ignored(self):
@@ -925,7 +1153,7 @@ class CoreTests(ServerCase):
         path.parent.mkdir(parents=True)
         path.write_text("{broken json", encoding="utf-8")
         self.assertEqual(core.load_repo_records(self.userdata), [])
-        self.assertEqual(len(core.load_catalog(self.userdata)), 2)
+        self.assertEqual(len(core.load_catalog(self.userdata)), 3)
         self.assertIn("Cannot read", core.log_path(self.userdata).read_text())
 
 
@@ -1219,21 +1447,25 @@ class UiTests(ServerCase):
         self.assertEqual(app.state, "main")
         self.assertEqual(app.selected, 0)
         self.assertEqual([row[2] for row in app.row_layout if row[0] == "header"],
-                         ["DISCS & DRIVES", "THEMES"])
+                         ["DISCS & DRIVES", "THEMES", "GAME DOWNLOADS"])
+        self.assertEqual([a.key for a in app.addons], ["skydisc", "nightsky", "rgsx"])
         self.assertFalse(app.installed["skydisc"])
         self.assertFalse(app.installed["nightsky"])
+        self.assertFalse(app.installed["rgsx"])
         app.draw()
-        self.assertEqual(app.max_scroll, 0)
+        self.assertGreater(app.max_scroll, 0)
         app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
         self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
+        self.assertEqual(app.selected, 2)
         app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
         self.assertEqual(app.selected, 0)
         app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_UP))
-        self.assertEqual(app.selected, 1)
+        self.assertEqual(app.selected, 2)
         app.handle_event(self.pygame.event.Event(self.pygame.JOYHATMOTION, hat=0, value=(0, 1)))
-        self.assertEqual(app.selected, 0)
-        app.handle_event(self.pygame.event.Event(self.pygame.JOYHATMOTION, hat=0, value=(0, -1)))
         self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYHATMOTION, hat=0, value=(0, -1)))
+        self.assertEqual(app.selected, 2)
         app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_ESCAPE))
         self.assertTrue(app.quit)
 
@@ -1338,10 +1570,10 @@ class UiTests(ServerCase):
         app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
         self.assertEqual(
             [row[2] for row in app.row_layout if row[0] == "header"],
-            ["DISCS & DRIVES", "THEMES", "EMULATION", "TOOLS"],
+            ["DISCS & DRIVES", "THEMES", "GAME DOWNLOADS", "EMULATION", "TOOLS"],
         )
         self.assertEqual([a.key for a in app.addons], [
-            "skydisc", "nightsky", "github:acme/cool-theme",
+            "skydisc", "nightsky", "github:acme/cool-theme", "rgsx",
             "github:acme/fallback-repo", "github:acme/broken-tool",
         ])
         self.assertGreater(app.max_scroll, 0)
@@ -1505,11 +1737,35 @@ class UiTests(ServerCase):
         self.assertTrue(app.installed["skydisc"])
         self.assertIsNotNone(app.remove_button_rect(0))
 
+    def test_install_rgsx_from_card(self):
+        os.environ["SUNSET_RGSX_URL"] = self.base_url + "/rgsx/RGSX_full_latest.zip"
+        try:
+            app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+            self.assertEqual([a.key for a in app.addons], ["skydisc", "nightsky", "rgsx"])
+            self.assertFalse(app.installed["rgsx"])
+            app.selected = 2
+            app.ensure_visible()
+            app.draw()
+            app.handle_event(self.pygame.event.Event(
+                self.pygame.MOUSEBUTTONDOWN, button=1, pos=app.button_rect(2).center))
+            self.assertEqual(app.state, "busy")
+            self.assertEqual(app.busy_addon.key, "rgsx")
+            self.wait(app)
+            self.assertEqual(app.state, "done", app.result_message)
+            self.assertEqual(app.result_title, "RGSX installed")
+            self.assertTrue(core.is_installed("rgsx", self.userdata))
+            self.assertTrue(app.installed["rgsx"])
+            self.assertIsNone(app.remove_button_rect(2))
+            app.draw()
+        finally:
+            os.environ.pop("SUNSET_RGSX_URL", None)
+
     def test_update_badge_after_install(self):
         core.run_install("nightsky", self.userdata, self.base_url)
         app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
         self.assertTrue(app.installed["nightsky"])
         self.assertFalse(app.installed["skydisc"])
+        self.assertFalse(app.installed["rgsx"])
 
 
 if __name__ == "__main__":
