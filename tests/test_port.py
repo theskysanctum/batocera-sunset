@@ -1455,7 +1455,10 @@ class InstallerTests(ServerCase):
                     '  <game><path>./Other.sh</path><name>Other</name></game>\n</gameList>\n')
         (ports / "gamelist.xml").write_text(existing)
         (self.userdata / "themes" / "Night Sky").mkdir(parents=True)
-        (self.userdata / "themes" / "Night Sky" / "theme.xml").write_text("keep me")
+        (self.userdata / "themes" / "Night Sky" / "theme.xml").write_text("remove me")
+        other_theme = self.userdata / "themes" / "Other Theme"
+        other_theme.mkdir(parents=True)
+        (other_theme / "theme.xml").write_text("keep me")
 
         result = self.run_install("--userdata", str(self.userdata))
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -1487,7 +1490,7 @@ class InstallerTests(ServerCase):
         root = ET.parse(ports / "gamelist.xml").getroot()
         self.assertEqual(len(root.findall("game")), 2)
 
-        # Uninstall removes the port and its entry, and keeps other games and add-ons.
+        # Uninstall removes the port, its entry and its add-ons; other games stay.
         result = self.run_install("uninstall", "--userdata", str(self.userdata))
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(port.exists())
@@ -1495,7 +1498,78 @@ class InstallerTests(ServerCase):
         self.assertFalse(data.exists())
         root = ET.parse(ports / "gamelist.xml").getroot()
         self.assertEqual([g.findtext("path") for g in root.findall("game")], ["./Other.sh"])
-        self.assertTrue((self.userdata / "themes" / "Night Sky" / "theme.xml").is_file())
+        self.assertFalse((self.userdata / "themes" / "Night Sky").exists())
+        self.assertEqual((other_theme / "theme.xml").read_text(), "keep me")
+
+    def test_uninstall_removes_installed_addons_and_keeps_other_files(self):
+        ports = self.userdata / "roms" / "ports"
+        ports.mkdir(parents=True)
+        (ports / "images").mkdir()
+        (ports / "videos").mkdir()
+        (ports / "Other.sh").write_text("#!/bin/sh\necho other\n")
+        (ports / "images" / "other.png").write_bytes(b"other image")
+        (ports / "videos" / "other.mp4").write_bytes(b"other video")
+        (ports / "gamelist.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<gameList>\n"
+            "  <!-- keep this comment -->\n"
+            "  <game>\n"
+            "    <path>./Other.sh</path>\n"
+            "    <name>Other</name>\n"
+            "  </game>\n"
+            "</gameList>\n",
+            encoding="utf-8",
+        )
+        other_theme = self.userdata / "themes" / "Other Theme"
+        other_theme.mkdir(parents=True)
+        (other_theme / "theme.xml").write_text("<theme/>")
+        result = self.run_install("--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        core.run_install("skydisc", self.userdata, self.base_url)
+        core.run_install("nightsky", self.userdata, self.base_url)
+        os.environ["SUNSET_RGSX_URL"] = self.base_url + "/rgsx/RGSX_full_latest.zip"
+        try:
+            core.run_install("rgsx", self.userdata, self.base_url)
+        finally:
+            os.environ.pop("SUNSET_RGSX_URL", None)
+        repo_addon = core.add_repo(self.userdata, "acme/cool-theme", "Themes")
+        core.run_install(repo_addon, self.userdata, self.base_url)
+        repo_file = self.userdata / "system/cool-theme/installed.txt"
+        self.assertTrue((self.userdata / "system/skydisc/bin/skydisc-scan").is_file())
+        self.assertTrue((self.userdata / "themes/Night Sky/theme.xml").is_file())
+        self.assertTrue((ports / "RGSX/RGSX.sh").is_file())
+        self.assertTrue(repo_file.is_file())
+        self.assertTrue((self.userdata / "system/sunset/repos.json").is_file())
+
+        result = self.run_install("uninstall", "--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Removed SkyDisc.", result.stdout)
+        self.assertIn("Removed Night Sky.", result.stdout)
+        self.assertIn("Removed RGSX.", result.stdout)
+        self.assertIn("Removed Sunset and its add-ons.", result.stdout)
+        self.assertFalse((ports / "Sunset.sh").exists())
+        self.assertFalse((ports / ".data/sunset").exists())
+        self.assertFalse((self.userdata / "system/skydisc").exists())
+        self.assertFalse(
+            (self.userdata / "system/configs/emulationstation/es_systems_skydisc.cfg").exists()
+        )
+        self.assertFalse((self.userdata / "system/services/skydisc_loader").exists())
+        self.assertFalse((self.userdata / "roms/skydisc").exists())
+        self.assertFalse((self.userdata / "themes/Night Sky").exists())
+        self.assertTrue((other_theme / "theme.xml").is_file())
+        self.assertFalse((ports / "RGSX").exists())
+        self.assertFalse((ports / "images/RGSX.png").exists())
+        self.assertFalse((ports / "videos/RGSX.mp4").exists())
+        self.assertEqual((ports / "images/other.png").read_bytes(), b"other image")
+        self.assertEqual((ports / "videos/other.mp4").read_bytes(), b"other video")
+        self.assertTrue((ports / "Other.sh").is_file())
+        gamelist = (ports / "gamelist.xml").read_text(encoding="utf-8")
+        self.assertIn("keep this comment", gamelist)
+        root = ET.parse(ports / "gamelist.xml").getroot()
+        self.assertEqual([g.findtext("path") for g in root.findall("game")], ["./Other.sh"])
+        self.assertEqual(oct(stat.S_IMODE((ports / "gamelist.xml").stat().st_mode)), "0o644")
+        self.assertFalse((self.userdata / "system/sunset").exists())
+        self.assertTrue(repo_file.is_file())
 
     def test_invalid_gamelist_is_left_alone(self):
         ports = self.userdata / "roms" / "ports"

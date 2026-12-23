@@ -201,6 +201,103 @@ Path(tmp).replace(path)
 PYEOF
 }
 
+remove_rgsx_gamelist() {
+    # Remove RGSX entries from the Ports game list; keep other entries and comments.
+    python3 - "$GAMELIST" <<'PYEOF'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+path = Path(sys.argv[1])
+RGSX_PATHS = ("./RGSX/RGSX.sh", "./RGSX.sh")
+if not path.is_file() or path.is_symlink():
+    raise SystemExit(0)
+try:
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    tree = ET.parse(path, parser=parser)
+    root = tree.getroot()
+    if root.tag != "gameList":
+        raise ValueError("root tag is not gameList")
+except Exception as exc:
+    sys.stderr.write("WARNING: %s is not valid XML (%s); it was left unchanged.\n" % (path, exc))
+    raise SystemExit(0)
+mine = [
+    game for game in root.findall("game")
+    if (game.findtext("path") or "").strip() in RGSX_PATHS
+]
+if not mine:
+    raise SystemExit(0)
+for game in mine:
+    root.remove(game)
+try:
+    ET.indent(tree, space="  ")
+except AttributeError:
+    pass
+tmp = path.with_name(path.name + ".tmp")
+try:
+    tree.write(tmp, encoding="UTF-8", xml_declaration=True)
+    tmp.chmod(0o644)
+    tmp.replace(path)
+except OSError as exc:
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    sys.stderr.write("WARNING: cannot write %s: %s\n" % (path, exc))
+PYEOF
+}
+
+remove_addons() {
+    # SkyDisc removal needs the SkyDisc service, mount and theme cleanup in the app.
+    if [ -d "$USERDATA/system/skydisc" ] || \
+       [ -f "$USERDATA/system/configs/emulationstation/es_systems_skydisc.cfg" ] || \
+       [ -f "$USERDATA/system/services/skydisc_loader" ] || \
+       [ -f "$USERDATA/system/skydisc-theme-copies.json" ] || \
+       [ -f "$USERDATA/roms/skydisc/.keep" ]; then
+        if [ -f "$PORTS/.data/$DATA_NAME/sunset_ui.py" ]; then
+            python3 "$PORTS/.data/$DATA_NAME/sunset_ui.py" \
+                --userdata "$USERDATA" --remove-addon skydisc || \
+                echo "WARNING: SkyDisc could not be removed completely."
+        else
+            echo "WARNING: SkyDisc files were found, but the Sunset app is missing; SkyDisc was not removed."
+        fi
+    fi
+
+    if [ -e "$USERDATA/themes/Night Sky" ] || [ -L "$USERDATA/themes/Night Sky" ]; then
+        if rm -rf "$USERDATA/themes/Night Sky"; then
+            echo "Removed Night Sky."
+        else
+            echo "WARNING: Night Sky could not be removed completely."
+        fi
+    fi
+    rm -rf "$USERDATA/themes/.night-sky-staging" "$USERDATA/themes/.night-sky-old"
+
+    rgsx_found=0
+    if [ -e "$PORTS/RGSX" ] || [ -L "$PORTS/RGSX" ] || \
+       [ -e "$PORTS/images/RGSX.png" ] || [ -L "$PORTS/images/RGSX.png" ] || \
+       [ -e "$PORTS/videos/RGSX.mp4" ] || [ -L "$PORTS/videos/RGSX.mp4" ]; then
+        rgsx_found=1
+    fi
+    if rm -rf "$PORTS/RGSX" && \
+       rm -f "$PORTS/images/RGSX.png" "$PORTS/videos/RGSX.mp4"; then
+        remove_rgsx_gamelist
+        if [ "$rgsx_found" = 1 ]; then
+            echo "Removed RGSX."
+        fi
+    else
+        echo "WARNING: RGSX could not be removed completely."
+    fi
+    rm -rf "$PORTS/.rgsx-staging" "$PORTS/.rgsx-old"
+
+    if [ -d "$USERDATA/system/sunset" ] || [ -L "$USERDATA/system/sunset" ]; then
+        if rm -rf "$USERDATA/system/sunset"; then
+            echo "Removed GitHub repo add-on records. Files from GitHub repo installers stay."
+        else
+            echo "WARNING: GitHub repo add-on records could not be removed."
+        fi
+    fi
+}
+
 es_reload() {
     if command -v curl >/dev/null 2>&1; then
         idle="$(curl -s --connect-timeout 1 http://127.0.0.1:1234/isIdle 2>/dev/null || true)"
@@ -228,9 +325,10 @@ if [ "$ACTION" = "install" ]; then
     echo "Open EmulationStation, go to Ports and start Sunset."
     echo "If the port does not show, update the Ports game list or restart EmulationStation."
 else
+    remove_addons
     update_gamelist remove
     rm -f "$PORTS/$PORT_FILE" "$PORTS/images/$IMAGE_NAME"
     rm -rf "$PORTS/.data/$DATA_NAME"
     es_reload
-    echo "Removed Sunset. Installed add-ons (SkyDisc, Night Sky and GitHub repos) stay."
+    echo "Removed Sunset and its add-ons."
 fi

@@ -189,10 +189,22 @@ is not the running Batocera `/userdata` with its built-in themes.
 sh install.sh uninstall
 ```
 
-This removes the port, the app files, the image and the gamelist entry. It does
-not touch installed add-ons, your `repos.json` catalog or install markers. If
-the gamelist has no entry for the port, the file is left as it is (and no
-gamelist is created). When piped, `uninstall` does not download the archive.
+This removes the port, the app files, the image and the gamelist entry. It also
+removes the add-ons that Sunset installed:
+
+- SkyDisc: stops and disables `skydisc_loader` on Batocera, cleans leftover
+  mounts, BIOS leftovers and theme copies, and removes the SkyDisc files. This
+  is the same as **Remove SkyDisc** in the app.
+- Night Sky: removes `<userdata>/themes/Night Sky`.
+- RGSX: removes `<userdata>/roms/ports/RGSX`, `<userdata>/roms/ports/images/RGSX.png`,
+  `<userdata>/roms/ports/videos/RGSX.mp4` and its gamelist entry.
+
+It also removes Sunset's GitHub repo records (`<userdata>/system/sunset`,
+including `repos.json` and install markers). Files that a GitHub repo
+`install.sh` added stay, because Sunset does not have an uninstall step for
+repo add-ons. Other ports, themes and gamelist entries stay. If the gamelist
+has no entry for the port, the file is left as it is (and no gamelist is
+created). When piped, `uninstall` does not download the archive.
 
 ## Use the app
 
@@ -403,8 +415,10 @@ The tests cover:
   `install.sh`, unsafe and symlink archives, missing repo, removal, bad
   `repos.json`
 - installer: shell syntax, Batocera-only guard, local copy and modes, gamelist
-  merge without duplicates, invalid gamelist left alone, uninstall handling,
-  piped install from an archive URL, piped uninstall without download, piped
+  merge without duplicates, invalid gamelist left alone, uninstall removes
+  built-in add-ons and GitHub repo records while other ports, themes and
+  gamelist entries stay, piped install from an archive URL, piped uninstall
+  without download, piped
   download error and bad archive, port launcher starts the app, CLI
   `--add-repo`, `--remove-repo` and `--remove-addon`
 - UI: category headers, keyboard, gamepad hat/axis/buttons, mouse, scrolling
@@ -417,7 +431,7 @@ The tests cover:
 ## What was checked
 
 - `sh -n` and `bash -n` on the shell scripts, `py_compile` on the Python files.
-- The test suite above (69 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
+- The test suite above (70 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
   dummy video driver.
 - A fullscreen run under Xvfb (1280x720 screen, X11 video driver) with
   `xdotool` key and mouse input. The Sunset window opened at 1280x720+0+0 and
