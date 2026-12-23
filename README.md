@@ -230,7 +230,7 @@ sh install.sh uninstall
 ```
 
 This removes the port, the app files, the image and the gamelist entry. It also
-removes the add-ons that Sunset installed:
+removes installed add-ons:
 
 - SkyDisc: stops and disables `skydisc_loader` on Batocera, cleans leftover
   mounts, BIOS leftovers and theme copies, and removes the SkyDisc files. This
@@ -238,6 +238,9 @@ removes the add-ons that Sunset installed:
 - Night Sky: removes `<userdata>/themes/Night Sky`.
 - RGSX: removes `<userdata>/roms/ports/RGSX`, `<userdata>/roms/ports/images/RGSX.png`,
   `<userdata>/roms/ports/videos/RGSX.mp4` and its gamelist entry.
+- GDL: removes `<userdata>/roms/ports/GDL`, `<userdata>/roms/ports/images/GDL.png`,
+  its gamelist entry and `<userdata>/saves/ports/gdl` (catalog, settings, logs and
+  API key files). Downloaded games in `<userdata>/roms/<system>` stay.
 
 For each installed GitHub repo add-on, Sunset downloads its repo archive and
 runs its optional `uninstall.sh` (see "Uninstall a GitHub repo add-on" above).
@@ -460,7 +463,7 @@ The tests cover:
   `repos.json`
 - installer: shell syntax, Batocera-only guard, local copy and modes, gamelist
   merge without duplicates, invalid gamelist left alone, uninstall removes
-  built-in add-ons and GitHub repo records while other ports, themes and
+  built-in add-ons, GDL and GitHub repo records while other ports, themes and
   gamelist entries stay, optional repo `uninstall.sh` success, missing script
   keeps files, script failure warning, unsafe, symlink and missing archives
   rejected, invalid marker skipped, repo without marker not downloaded, piped

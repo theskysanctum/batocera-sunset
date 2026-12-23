@@ -201,15 +201,15 @@ Path(tmp).replace(path)
 PYEOF
 }
 
-remove_rgsx_gamelist() {
-    # Remove RGSX entries from the Ports game list; keep other entries and comments.
-    python3 - "$GAMELIST" <<'PYEOF'
+remove_gamelist_entries() {
+    # Remove the given Ports game list paths; keep other entries and comments.
+    python3 - "$GAMELIST" "$@" <<'PYEOF'
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 path = Path(sys.argv[1])
-RGSX_PATHS = ("./RGSX/RGSX.sh", "./RGSX.sh")
+remove_paths = set(sys.argv[2:])
 if not path.is_file() or path.is_symlink():
     raise SystemExit(0)
 try:
@@ -223,7 +223,7 @@ except Exception as exc:
     raise SystemExit(0)
 mine = [
     game for game in root.findall("game")
-    if (game.findtext("path") or "").strip() in RGSX_PATHS
+    if (game.findtext("path") or "").strip() in remove_paths
 ]
 if not mine:
     raise SystemExit(0)
@@ -443,7 +443,7 @@ remove_addons() {
     fi
     if rm -rf "$PORTS/RGSX" && \
        rm -f "$PORTS/images/RGSX.png" "$PORTS/videos/RGSX.mp4"; then
-        remove_rgsx_gamelist
+        remove_gamelist_entries "./RGSX/RGSX.sh" "./RGSX.sh"
         if [ "$rgsx_found" = 1 ]; then
             echo "Removed RGSX."
         fi
@@ -451,6 +451,24 @@ remove_addons() {
         echo "WARNING: RGSX could not be removed completely."
     fi
     rm -rf "$PORTS/.rgsx-staging" "$PORTS/.rgsx-old"
+
+    gdl_found=0
+    if [ -e "$PORTS/GDL" ] || [ -L "$PORTS/GDL" ] || \
+       [ -e "$PORTS/images/GDL.png" ] || [ -L "$PORTS/images/GDL.png" ] || \
+       [ -e "$PORTS/videos/GDL.mp4" ] || [ -L "$PORTS/videos/GDL.mp4" ] || \
+       [ -e "$USERDATA/saves/ports/gdl" ] || [ -L "$USERDATA/saves/ports/gdl" ]; then
+        gdl_found=1
+    fi
+    if rm -rf "$PORTS/GDL" "$USERDATA/saves/ports/gdl" && \
+       rm -f "$PORTS/images/GDL.png" "$PORTS/videos/GDL.mp4"; then
+        remove_gamelist_entries "./GDL/GDL.sh" "./GDL.sh"
+        if [ "$gdl_found" = 1 ]; then
+            echo "Removed GDL."
+        fi
+    else
+        echo "WARNING: GDL could not be removed completely."
+    fi
+    rm -rf "$PORTS/.gdl-staging" "$PORTS/.gdl-old"
 
     remove_github_repos
 

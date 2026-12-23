@@ -1603,12 +1603,35 @@ class InstallerTests(ServerCase):
             core.run_install("rgsx", self.userdata, self.base_url)
         finally:
             os.environ.pop("SUNSET_RGSX_URL", None)
+        # GDL is a separate fork of RGSX: port folder, image, save data and
+        # gamelist entries (with or without the folder prefix).
+        (ports / "GDL").mkdir()
+        (ports / "GDL" / "GDL.sh").write_text("#!/bin/bash\necho gdl\n")
+        (ports / "GDL" / "gdl_ui.py").write_text("print('gdl')\n")
+        (ports / "images" / "GDL.png").write_bytes(b"GDL image")
+        (ports / "videos" / "GDL.mp4").write_bytes(b"GDL video")
+        gdl_saves = self.userdata / "saves" / "ports" / "gdl"
+        gdl_saves.mkdir(parents=True)
+        (gdl_saves / "gdl.sqlite3").write_bytes(b"gdl database")
+        (gdl_saves / "gdl_settings.json").write_text("{}\n")
+        (gdl_saves / "1FichierAPI.txt").write_text("key\n")
+        (ports / "gamelist.xml").write_text(
+            (ports / "gamelist.xml").read_text(encoding="utf-8").replace(
+                "</gameList>",
+                "  <game><path>./GDL/GDL.sh</path><name>GDL</name></game>\n"
+                "  <game><path>./GDL.sh</path><name>GDL old</name></game>\n"
+                "</gameList>",
+            ),
+            encoding="utf-8",
+        )
         repo_addon = core.add_repo(self.userdata, "acme/cool-theme", "Themes")
         core.run_install(repo_addon, self.userdata, self.base_url)
         repo_file = self.userdata / "system/cool-theme/installed.txt"
         self.assertTrue((self.userdata / "system/skydisc/bin/skydisc-scan").is_file())
         self.assertTrue((self.userdata / "themes/Night Sky/theme.xml").is_file())
         self.assertTrue((ports / "RGSX/RGSX.sh").is_file())
+        self.assertTrue((ports / "GDL/GDL.sh").is_file())
+        self.assertTrue((gdl_saves / "gdl_settings.json").is_file())
         self.assertTrue(repo_file.is_file())
         self.assertTrue((self.userdata / "system/sunset/repos.json").is_file())
 
@@ -1621,6 +1644,7 @@ class InstallerTests(ServerCase):
         self.assertIn("Removed SkyDisc.", result.stdout)
         self.assertIn("Removed Night Sky.", result.stdout)
         self.assertIn("Removed RGSX.", result.stdout)
+        self.assertIn("Removed GDL.", result.stdout)
         self.assertIn("Removed Sunset and its add-ons.", result.stdout)
         self.assertFalse((ports / "Sunset.sh").exists())
         self.assertFalse((ports / ".data/sunset").exists())
@@ -1635,6 +1659,10 @@ class InstallerTests(ServerCase):
         self.assertFalse((ports / "RGSX").exists())
         self.assertFalse((ports / "images/RGSX.png").exists())
         self.assertFalse((ports / "videos/RGSX.mp4").exists())
+        self.assertFalse((ports / "GDL").exists())
+        self.assertFalse((ports / "images/GDL.png").exists())
+        self.assertFalse((ports / "videos/GDL.mp4").exists())
+        self.assertFalse((self.userdata / "saves/ports/gdl").exists())
         self.assertEqual((ports / "images/other.png").read_bytes(), b"other image")
         self.assertEqual((ports / "videos/other.mp4").read_bytes(), b"other video")
         self.assertTrue((ports / "Other.sh").is_file())
