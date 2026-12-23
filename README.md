@@ -87,6 +87,9 @@ Remove a repo from the catalog:
 python3 /userdata/roms/ports/.data/sunset/sunset_ui.py --remove-repo owner/repo
 ```
 
+This only changes the catalog. It does not remove installed files or run the
+repo's `uninstall.sh`.
+
 You can also edit `repos.json` yourself:
 
 ```json
@@ -118,8 +121,45 @@ optional. Restart Sunset to see changes in the app.
   the script output. A non-zero exit shows the last `ERROR` line in the app.
 - The repo name and `owner/repo` show on the card. The tag line reads
   `GITHUB · OWNER/REPO`.
-- Install files stay where the script puts them. Sunset does not run an
-  uninstall script for repos.
+- Optional: an `uninstall.sh` file at the root of the repository. Sunset runs
+  it when you uninstall Sunset. See "Uninstall a GitHub repo add-on" below.
+- Install files stay where the script puts them. If the repo has no
+  `uninstall.sh`, or if its uninstall script fails, the files stay when Sunset
+  is uninstalled.
+
+### Uninstall a GitHub repo add-on
+
+A GitHub repo add-on can include an optional `uninstall.sh` file at the root
+of the repository. `sh install.sh uninstall` runs it before it deletes Sunset.
+Removing a repo from the catalog with `--remove-repo` does not run the script
+and does not remove files.
+
+The uninstall contract for repos:
+
+- Sunset runs `uninstall.sh` only for repos with an install marker in
+  `<userdata>/system/sunset/installed/`. The marker holds the repo name and the
+  branch that Sunset installed from.
+- Sunset downloads the repo archive for that branch again from GitHub
+  (`codeload.github.com`), so the computer needs internet access.
+- Sunset checks the archive with the same rules as the install: no absolute
+  paths, no `..` paths and only regular files and folders. It rejects links
+  and other special entries. It does not unpack a rejected archive and does
+  not run a script from it.
+- Sunset unpacks the archive into a temporary folder and runs
+  `sh uninstall.sh` from the repo root there. The script runs from that fresh
+  copy, not from the installed files. Use the userdata path to find the files
+  to remove.
+- Sunset passes `--userdata DIR` when the userdata folder is not `/userdata`.
+  The script must honor it, as `install.sh` does.
+- The script output goes to `<userdata>/system/logs/sunset.log`.
+- Exit code 0 means success. Sunset prints
+  `Removed GitHub repo add-on owner/repo.`
+- A non-zero exit code or a timeout (5 minutes) prints a warning. The files
+  stay, and Sunset continues with the next add-on and with its own removal.
+- If the repo has no `uninstall.sh`, Sunset prints a note that its files stay.
+  If the download fails, Sunset prints a warning and the files stay.
+- `uninstall.sh` runs with the same rights as `install.sh`. Add only repos that
+  you trust.
 
 ## Install on Batocera
 
@@ -199,12 +239,16 @@ removes the add-ons that Sunset installed:
 - RGSX: removes `<userdata>/roms/ports/RGSX`, `<userdata>/roms/ports/images/RGSX.png`,
   `<userdata>/roms/ports/videos/RGSX.mp4` and its gamelist entry.
 
-It also removes Sunset's GitHub repo records (`<userdata>/system/sunset`,
-including `repos.json` and install markers). Files that a GitHub repo
-`install.sh` added stay, because Sunset does not have an uninstall step for
-repo add-ons. Other ports, themes and gamelist entries stay. If the gamelist
-has no entry for the port, the file is left as it is (and no gamelist is
-created). When piped, `uninstall` does not download the archive.
+For each installed GitHub repo add-on, Sunset downloads its repo archive and
+runs its optional `uninstall.sh` (see "Uninstall a GitHub repo add-on" above).
+It prints a warning if the script fails or the repo cannot be reached. Then it
+removes Sunset's GitHub repo records (`<userdata>/system/sunset`, including
+`repos.json` and install markers). Files from a repo without `uninstall.sh`,
+or from a repo whose uninstall script fails, stay. Other ports, themes and
+gamelist entries stay. If the gamelist has no entry for the port, the file is
+left as it is (and no gamelist is created). When piped, `uninstall` does not
+download the Sunset archive. It downloads a GitHub repo archive only when an
+install marker for that repo exists.
 
 ## Use the app
 
@@ -417,8 +461,10 @@ The tests cover:
 - installer: shell syntax, Batocera-only guard, local copy and modes, gamelist
   merge without duplicates, invalid gamelist left alone, uninstall removes
   built-in add-ons and GitHub repo records while other ports, themes and
-  gamelist entries stay, piped install from an archive URL, piped uninstall
-  without download, piped
+  gamelist entries stay, optional repo `uninstall.sh` success, missing script
+  keeps files, script failure warning, unsafe, symlink and missing archives
+  rejected, invalid marker skipped, repo without marker not downloaded, piped
+  install from an archive URL, piped uninstall without download, piped
   download error and bad archive, port launcher starts the app, CLI
   `--add-repo`, `--remove-repo` and `--remove-addon`
 - UI: category headers, keyboard, gamepad hat/axis/buttons, mouse, scrolling
@@ -431,7 +477,7 @@ The tests cover:
 ## What was checked
 
 - `sh -n` and `bash -n` on the shell scripts, `py_compile` on the Python files.
-- The test suite above (70 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
+- The test suite above (72 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
   dummy video driver.
 - A fullscreen run under Xvfb (1280x720 screen, X11 video driver) with
   `xdotool` key and mouse input. The Sunset window opened at 1280x720+0+0 and
@@ -498,3 +544,5 @@ The tests cover:
 - Scaling to 1080p/4K on a real display or a window manager. Xvfb has no
   window manager, so the fullscreen test used a 1280x720 screen.
 - A physical gamepad.
+- The optional GitHub repo `uninstall.sh` step with a real GitHub repo or on a
+  real Batocera machine. It was tested with local test archives on WSL.

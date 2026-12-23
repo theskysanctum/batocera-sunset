@@ -247,6 +247,169 @@ except OSError as exc:
 PYEOF
 }
 
+remove_github_repos() {
+    # Run optional uninstall.sh from each installed GitHub repo.
+    python3 - "$USERDATA" <<'PYEOF'
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+userdata = Path(sys.argv[1])
+installed_dir = userdata / "system" / "sunset" / "installed"
+log_path = userdata / "system" / "logs" / "sunset.log"
+OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
+
+
+def log(message):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            for line in str(message).splitlines() or [""]:
+                handle.write("%s %s\n" % (stamp, line))
+    except OSError:
+        pass
+
+
+def say(message):
+    print(message, flush=True)
+
+
+def valid_repo(value):
+    parts = value.split("/")
+    if len(parts) != 2:
+        return False
+    owner, repo = parts
+    return (
+        bool(OWNER_RE.fullmatch(owner))
+        and bool(REPO_RE.fullmatch(repo))
+        and repo not in (".", "..")
+    )
+
+
+def last_error_line(output):
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.upper().startswith("ERROR"):
+            return line
+    return lines[-1] if lines else "No output."
+
+
+if not installed_dir.is_dir():
+    raise SystemExit(0)
+for marker in sorted(installed_dir.glob("*.installed")):
+    if not marker.is_file() or marker.is_symlink():
+        continue
+    try:
+        lines = marker.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        say("WARNING: Cannot read GitHub repo marker %s: %s" % (marker, exc))
+        continue
+    repo = lines[0].strip() if lines else ""
+    branch = lines[1].strip() if len(lines) > 1 else ""
+    expected = repo.casefold().replace("/", "__") + ".installed"
+    if (
+        not valid_repo(repo)
+        or marker.name.casefold() != expected
+        or not BRANCH_RE.fullmatch(branch)
+        or ".." in branch
+        or branch.startswith("/")
+        or branch.endswith("/")
+    ):
+        say("WARNING: Skipped GitHub repo marker %s: it has an invalid name or branch." % marker.name)
+        continue
+    base = os.environ.get("SUNSET_GITHUB_CODELOAD", "https://codeload.github.com").rstrip("/")
+    url = f"{base}/{repo}/tar.gz/refs/heads/{urllib.parse.quote(branch, safe='/')}"
+    work = Path(tempfile.mkdtemp(prefix="sunset-repo-uninstall-"))
+    try:
+        archive = work / "repo.tar.gz"
+        request = urllib.request.Request(url, headers={"User-Agent": "Sunset"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response, archive.open("wb") as handle:
+                shutil.copyfileobj(response, handle)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise ValueError(f"github.com/{repo} has no branch {branch} (HTTP 404).") from exc
+            raise ValueError(f"GitHub answered HTTP {exc.code} for {repo}.") from exc
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise ValueError(f"cannot download {repo} from GitHub: {exc}") from exc
+        extract_dir = work / "src"
+        extract_dir.mkdir()
+        try:
+            with tarfile.open(archive, "r:gz") as tf:
+                members = tf.getmembers()
+                if not members:
+                    raise ValueError("the repository archive is empty.")
+                for member in members:
+                    name = member.name
+                    if (
+                        not name
+                        or name.startswith("/")
+                        or "\\" in name
+                        or ".." in Path(name).parts
+                    ):
+                        raise ValueError(f"the repository archive has an unsafe path: {name}")
+                    if not (member.isfile() or member.isdir()):
+                        raise ValueError(
+                            f"the repository archive has an unsupported entry: {name}"
+                        )
+                if hasattr(tarfile, "data_filter"):
+                    tf.extractall(extract_dir, members=members, filter="data")
+                else:
+                    tf.extractall(extract_dir, members=members)
+        except (tarfile.TarError, OSError) as exc:
+            raise ValueError(f"the repository archive is not valid: {exc}") from exc
+        entries = list(extract_dir.iterdir())
+        root = entries[0] if len(entries) == 1 and entries[0].is_dir() else extract_dir
+        script = root / "uninstall.sh"
+        if not script.is_file() or script.is_symlink():
+            say(f"GitHub repo add-on {repo} has no uninstall.sh; its files stay.")
+            log(f"{repo}: no uninstall.sh; uninstall skipped.")
+            continue
+        args = ["sh", str(script)]
+        if os.path.abspath(str(userdata)) != "/userdata":
+            args += ["--userdata", str(userdata)]
+        log(f"{repo}: running uninstaller: " + " ".join(args))
+        try:
+            result = subprocess.run(
+                args, cwd=str(root), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace",
+                timeout=300.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("the uninstall script took too long and was stopped.") from exc
+        output = result.stdout or ""
+        if output:
+            log(f"{repo} uninstaller output:\n" + output.rstrip())
+        if result.returncode != 0:
+            message = (
+                f"the uninstall script failed (exit code {result.returncode}): "
+                f"{last_error_line(output)}"
+            )
+            say(f"WARNING: Cannot remove GitHub repo add-on {repo}: {message}")
+            log(f"{repo}: warning: {message}")
+            continue
+        say(f"Removed GitHub repo add-on {repo}.")
+        log(f"{repo}: uninstall finished.")
+    except Exception as exc:
+        say(f"WARNING: Cannot remove GitHub repo add-on {repo}: {exc}")
+        log(f"{repo}: warning: {exc}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+PYEOF
+}
+
 remove_addons() {
     # SkyDisc removal needs the SkyDisc service, mount and theme cleanup in the app.
     if [ -d "$USERDATA/system/skydisc" ] || \
@@ -289,9 +452,11 @@ remove_addons() {
     fi
     rm -rf "$PORTS/.rgsx-staging" "$PORTS/.rgsx-old"
 
+    remove_github_repos
+
     if [ -d "$USERDATA/system/sunset" ] || [ -L "$USERDATA/system/sunset" ]; then
         if rm -rf "$USERDATA/system/sunset"; then
-            echo "Removed GitHub repo add-on records. Files from GitHub repo installers stay."
+            echo "Removed GitHub repo add-on records."
         else
             echo "WARNING: GitHub repo add-on records could not be removed."
         fi

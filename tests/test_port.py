@@ -144,10 +144,63 @@ printf 'fallback repo files\\n' > "$userdata/system/fallback-repo/installed.txt"
 echo "Fallback repo installed."
 """
 
+REMOVABLE_INSTALLER = """#!/bin/sh
+userdata="/userdata"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --userdata) shift; userdata="$1" ;;
+    esac
+    shift
+done
+mkdir -p "$userdata/system/removable-tool"
+printf 'removable tool files\\n' > "$userdata/system/removable-tool/installed.txt"
+echo "Removable Tool installed."
+"""
+
+REMOVABLE_UNINSTALLER = """#!/bin/sh
+userdata="/userdata"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --userdata) shift; userdata="$1" ;;
+    esac
+    shift
+done
+rm -rf "$userdata/system/removable-tool"
+echo "Removable Tool removed."
+"""
+
+BROKEN_UNINSTALLER = """#!/bin/sh
+echo "ERROR: simulated uninstall failure"
+exit 4
+"""
+
+BROKEN_UNINSTALL_INSTALLER = """#!/bin/sh
+userdata="/userdata"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --userdata) shift; userdata="$1" ;;
+    esac
+    shift
+done
+mkdir -p "$userdata/system/broken-uninstall"
+printf 'broken uninstall files\\n' > "$userdata/system/broken-uninstall/installed.txt"
+echo "Broken Uninstall installed."
+"""
+
 REPO_META = {
     "acme/cool-theme": {
         "name": "Cool Theme",
         "description": "A cool theme for tests.",
+        "default_branch": "main",
+    },
+    "acme/removable-tool": {
+        "name": "Removable Tool",
+        "description": "A tool with an uninstall script.",
+        "default_branch": "main",
+    },
+    "acme/broken-uninstall": {
+        "name": "Broken Uninstall",
+        "description": "A tool whose uninstall script fails.",
         "default_branch": "main",
     },
     "acme/broken-tool": {
@@ -192,7 +245,7 @@ def make_tar_gz(folder, files, links=None):
             payload = data.encode("utf-8") if isinstance(data, str) else data
             info = tarfile.TarInfo(f"{folder}/{name}" if folder else name)
             info.size = len(payload)
-            info.mode = 0o755 if name == "install.sh" else 0o644
+            info.mode = 0o755 if name in ("install.sh", "uninstall.sh") else 0o644
             tf.addfile(info, io.BytesIO(payload))
         for name, target in (links or {}).items():
             info = tarfile.TarInfo(f"{folder}/{name}" if folder else name)
@@ -206,6 +259,21 @@ REPO_ARCHIVES = {
     (core.SKYDISC_REPO, "main"): make_skydisc_tar,
     ("acme/cool-theme", "main"): lambda: make_tar_gz(
         "cool-theme-main", {"install.sh": COOL_INSTALLER, "README.md": "# cool\n"}
+    ),
+    ("acme/removable-tool", "main"): lambda: make_tar_gz(
+        "removable-tool-main",
+        {
+            "install.sh": REMOVABLE_INSTALLER,
+            "uninstall.sh": REMOVABLE_UNINSTALLER,
+            "data.txt": "removable tool\n",
+        },
+    ),
+    ("acme/broken-uninstall", "main"): lambda: make_tar_gz(
+        "broken-uninstall-main",
+        {
+            "install.sh": BROKEN_UNINSTALL_INSTALLER,
+            "uninstall.sh": BROKEN_UNINSTALLER,
+        },
     ),
     ("acme/fallback-repo", "master"): lambda: make_tar_gz(
         "fallback-repo-master",
@@ -1365,10 +1433,13 @@ class CoreTests(ServerCase):
 
 
 class InstallerTests(ServerCase):
-    def run_install(self, *args):
+    def run_install(self, *args, env_extra=None):
+        env = dict(os.environ)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             ["sh", str(PROJECT / "install.sh"), *args],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
         )
 
     def run_piped(self, script, *args, env_extra=None):
@@ -1541,8 +1612,12 @@ class InstallerTests(ServerCase):
         self.assertTrue(repo_file.is_file())
         self.assertTrue((self.userdata / "system/sunset/repos.json").is_file())
 
-        result = self.run_install("uninstall", "--userdata", str(self.userdata))
+        result = self.run_install(
+            "uninstall", "--userdata", str(self.userdata),
+            env_extra={"SUNSET_GITHUB_CODELOAD": self.base_url + "/codeload"},
+        )
         self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("GitHub repo add-on acme/cool-theme has no uninstall.sh; its files stay.", result.stdout)
         self.assertIn("Removed SkyDisc.", result.stdout)
         self.assertIn("Removed Night Sky.", result.stdout)
         self.assertIn("Removed RGSX.", result.stdout)
@@ -1570,6 +1645,100 @@ class InstallerTests(ServerCase):
         self.assertEqual(oct(stat.S_IMODE((ports / "gamelist.xml").stat().st_mode)), "0o644")
         self.assertFalse((self.userdata / "system/sunset").exists())
         self.assertTrue(repo_file.is_file())
+
+    def test_uninstall_runs_optional_repo_uninstall_scripts(self):
+        result = self.run_install("--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        removable = core.add_repo(self.userdata, "acme/removable-tool", "Tools")
+        core.run_install(removable, self.userdata, self.base_url)
+        broken = core.add_repo(self.userdata, "acme/broken-uninstall", "Tools")
+        core.run_install(broken, self.userdata, self.base_url)
+        tool_dir = self.userdata / "system/removable-tool"
+        broken_dir = self.userdata / "system/broken-uninstall"
+        self.assertTrue((tool_dir / "installed.txt").is_file())
+        self.assertTrue((broken_dir / "installed.txt").is_file())
+
+        # Markers for repos with unsafe, linked or missing archives. Their own
+        # files must stay, and their uninstall scripts must never run.
+        for repo, folder in (
+            ("acme/unsafe", "unsafe"),
+            ("acme/symlink", "symlink"),
+            ("acme/missing-repo", "missing-repo"),
+        ):
+            keep = self.userdata / "system" / folder / "keep.txt"
+            keep.parent.mkdir(parents=True)
+            keep.write_text("keep")
+            marker = core.repo_marker_path(self.userdata, repo)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(f"{repo}\nmain\n2026-01-01 00:00:00\n", encoding="utf-8")
+        installed = self.userdata / "system/sunset/installed"
+        (installed / "not-a-repo.installed").write_text("../evil\nmain\n", encoding="utf-8")
+        Handler.HITS.clear()
+
+        result = self.run_install(
+            "uninstall", "--userdata", str(self.userdata),
+            env_extra={"SUNSET_GITHUB_CODELOAD": self.base_url + "/codeload"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Removed GitHub repo add-on acme/removable-tool.", result.stdout)
+        self.assertFalse(tool_dir.exists())
+        self.assertIn(
+            "WARNING: Cannot remove GitHub repo add-on acme/broken-uninstall: "
+            "the uninstall script failed (exit code 4): ERROR: simulated uninstall failure",
+            result.stdout,
+        )
+        self.assertTrue((broken_dir / "installed.txt").is_file())
+        self.assertIn(
+            "WARNING: Cannot remove GitHub repo add-on acme/unsafe: "
+            "the repository archive has an unsafe path: ../escape.txt",
+            result.stdout,
+        )
+        self.assertIn(
+            "WARNING: Cannot remove GitHub repo add-on acme/symlink: "
+            "the repository archive has an unsupported entry: symlink-main/link",
+            result.stdout,
+        )
+        self.assertIn(
+            "WARNING: Cannot remove GitHub repo add-on acme/missing-repo: "
+            "github.com/acme/missing-repo has no branch main (HTTP 404).",
+            result.stdout,
+        )
+        self.assertIn(
+            "WARNING: Skipped GitHub repo marker not-a-repo.installed: "
+            "it has an invalid name or branch.",
+            result.stdout,
+        )
+        for folder in ("unsafe", "symlink", "missing-repo"):
+            self.assertEqual(
+                (self.userdata / "system" / folder / "keep.txt").read_text(), "keep"
+            )
+        self.assertFalse((self.userdata / "system/sunset").exists())
+        self.assertFalse((self.userdata / "roms/ports/Sunset.sh").exists())
+        self.assertIn("Removed Sunset and its add-ons.", result.stdout)
+        self.assertIn(
+            "/codeload/acme/removable-tool/tar.gz/refs/heads/main", Handler.HITS
+        )
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("acme/removable-tool: running uninstaller:", log)
+        self.assertIn("Removable Tool removed.", log)
+        self.assertIn("acme/removable-tool: uninstall finished.", log)
+        self.assertIn("acme/broken-uninstall: warning: the uninstall script failed", log)
+        self.assertIn("acme/unsafe: warning: the repository archive has an unsafe path", log)
+
+    def test_uninstall_skips_repos_without_install_markers(self):
+        result = self.run_install("--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        core.add_repo(self.userdata, "acme/removable-tool", "Tools")
+        Handler.HITS.clear()
+        result = self.run_install(
+            "uninstall", "--userdata", str(self.userdata),
+            env_extra={"SUNSET_GITHUB_CODELOAD": self.base_url + "/codeload"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("acme/removable-tool", result.stdout)
+        self.assertFalse(any("removable-tool" in hit for hit in Handler.HITS))
+        self.assertIn("Removed GitHub repo add-on records.", result.stdout)
+        self.assertFalse((self.userdata / "system/sunset").exists())
 
     def test_invalid_gamelist_is_left_alone(self):
         ports = self.userdata / "roms" / "ports"
