@@ -1,0 +1,1516 @@
+#!/usr/bin/env python3
+"""Tests for Sunset, the Batocera add-ons port.
+
+Run from the project folder:
+    python3 -m unittest discover -s tests -v
+"""
+from __future__ import annotations
+
+import hashlib
+import http.server
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+PROJECT = Path(__file__).resolve().parent.parent
+APP_DIR = PROJECT / "overlay" / "roms" / "ports" / ".data" / "sunset"
+sys.path.insert(0, str(APP_DIR))
+
+import sunset_core as core  # noqa: E402
+import sunset_ui as ui  # noqa: E402
+
+SKYDISC_TOP = "batocera-skydisc-main"
+XISO_BINARY = b"#!/bin/sh\necho extract-xiso test build\n"
+XISO_LICENSE = b"extract-xiso test license\n"
+SKYDISC_FILES = {
+    "overlay/system/skydisc/bin/skydisc-scan": "#!/bin/sh\necho scan\n",
+    "overlay/system/skydisc/bin/skydisc-launch": "#!/bin/sh\necho launch\n",
+    "overlay/system/skydisc/bin/skydisc-builder": "#!/bin/sh\necho builder\n",
+    "overlay/system/skydisc/bin/xorriso": "#!/bin/sh\necho xorriso\n",
+    "overlay/system/skydisc/lib/skydisc_common.py": "# common\n",
+    "overlay/system/skydisc/platforms.json": '{"psx": "psx"}\n',
+    "overlay/system/skydisc/licenses/xorriso-NOTICE.txt": "xorriso notice\n",
+    "overlay/system/skydisc/theme/skydisc.svg": "<svg>skydisc</svg>\n",
+    "overlay/system/skydisc/theme/skydisc-w.svg": "<svg>skydisc-w</svg>\n",
+    "overlay/system/services/skydisc_loader": "#!/bin/bash\n# fake service\n",
+    "overlay/system/configs/emulationstation/es_systems_skydisc.cfg": "<systemList/>\n",
+    "overlay/roms/skydisc/.keep": "",
+    # This trap must never run: Sunset installs the overlay itself.
+    "install.sh": "#!/bin/sh\necho trap\nexit 99\n",
+    "README.md": "# skydisc\n",
+}
+
+
+def make_skydisc_tar(files=None, drop=(), links=None, folder=SKYDISC_TOP):
+    content = dict(SKYDISC_FILES)
+    if files:
+        content.update(files)
+    for name in drop:
+        content.pop(name, None)
+    return make_tar_gz(folder, content, links)
+
+
+def make_xiso_zip(binary=XISO_BINARY, license_text=XISO_LICENSE):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("extract-xiso", binary)
+        if license_text is not None:
+            zf.writestr("LICENSE.TXT", license_text)
+    return buffer.getvalue()
+
+
+XISO_ZIP = make_xiso_zip()
+
+
+def make_sunset_archive():
+    buffer = io.BytesIO()
+    root = PROJECT / "overlay"
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tf:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            name = "batocera-sunset-main/overlay/" + path.relative_to(root).as_posix()
+            tf.add(path, arcname=name)
+    return buffer.getvalue()
+
+
+COOL_INSTALLER = """#!/bin/sh
+userdata="/userdata"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --userdata) shift; userdata="$1" ;;
+    esac
+    shift
+done
+mkdir -p "$userdata/system/cool-theme"
+printf 'cool theme files\\n' > "$userdata/system/cool-theme/installed.txt"
+echo "Cool Theme installed."
+"""
+
+FALLBACK_INSTALLER = """#!/bin/sh
+userdata="/userdata"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --userdata) shift; userdata="$1" ;;
+    esac
+    shift
+done
+mkdir -p "$userdata/system/fallback-repo"
+printf 'fallback repo files\\n' > "$userdata/system/fallback-repo/installed.txt"
+echo "Fallback repo installed."
+"""
+
+REPO_META = {
+    "acme/cool-theme": {
+        "name": "Cool Theme",
+        "description": "A cool theme for tests.",
+        "default_branch": "main",
+    },
+    "acme/broken-tool": {
+        "name": "Broken Tool",
+        "description": "A tool that fails on install.",
+        "default_branch": "main",
+    },
+    "acme/no-installer": {
+        "name": "No Installer",
+        "description": "A repo with no install script.",
+        "default_branch": "main",
+    },
+    "acme/unsafe": {
+        "name": "Unsafe",
+        "description": "A repo with a bad archive.",
+        "default_branch": "main",
+    },
+}
+
+
+def make_theme_zip(extra=None):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        entries = {
+            "README.txt": b"Night Sky readme\n",
+            "Night Sky/theme.xml": b"<theme><name>Night Sky</name></theme>\n",
+            "Night Sky/art/logo.txt": b"logo\n",
+            "Night Sky/art/fonts/font.txt": b"font\n",
+            "Night Sky/shots/shot.bin": bytes(range(64)) * 40,
+        }
+        for name, data in entries.items():
+            zf.writestr(name, data)
+        for name, data in (extra or {}).items():
+            zf.writestr(name, data)
+    return buffer.getvalue()
+
+
+def make_tar_gz(folder, files, links=None):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tf:
+        for name, data in files.items():
+            payload = data.encode("utf-8") if isinstance(data, str) else data
+            info = tarfile.TarInfo(f"{folder}/{name}" if folder else name)
+            info.size = len(payload)
+            info.mode = 0o755 if name == "install.sh" else 0o644
+            tf.addfile(info, io.BytesIO(payload))
+        for name, target in (links or {}).items():
+            info = tarfile.TarInfo(f"{folder}/{name}" if folder else name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            tf.addfile(info)
+    return buffer.getvalue()
+
+
+REPO_ARCHIVES = {
+    (core.SKYDISC_REPO, "main"): make_skydisc_tar,
+    ("acme/cool-theme", "main"): lambda: make_tar_gz(
+        "cool-theme-main", {"install.sh": COOL_INSTALLER, "README.md": "# cool\n"}
+    ),
+    ("acme/fallback-repo", "master"): lambda: make_tar_gz(
+        "fallback-repo-master",
+        {"install.sh": FALLBACK_INSTALLER, "data.txt": "fallback\n"},
+    ),
+    ("acme/broken-tool", "main"): lambda: make_tar_gz(
+        "broken-tool-main",
+        {"install.sh": "#!/bin/sh\necho 'ERROR: simulated failure'\nexit 3\n"},
+    ),
+    ("acme/no-installer", "main"): lambda: make_tar_gz(
+        "no-installer-main", {"README.md": "# no installer\n"}
+    ),
+    ("acme/unsafe", "main"): lambda: make_tar_gz(
+        "",
+        {"install.sh": "#!/bin/sh\necho bad\n", "../escape.txt": "bad\n"},
+    ),
+    ("acme/symlink", "main"): lambda: make_tar_gz(
+        "symlink-main",
+        {"install.sh": "#!/bin/sh\necho bad\n"},
+        links={"link": "/etc/passwd"},
+    ),
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    HITS = []
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body=b"", content_type="text/plain"):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        Handler.HITS.append(path)
+        if path == "/batocera/night-sky/night-sky.zip":
+            self._send(200, make_theme_zip(), "application/zip")
+        elif path == "/bad/batocera/night-sky/night-sky.zip":
+            self._send(
+                200,
+                make_theme_zip({"Night Sky/theme.xml": b"x", "Other/evil.txt": b"bad"}),
+                "application/zip",
+            )
+        elif path == "/slip/batocera/night-sky/night-sky.zip":
+            body = make_theme_zip({"Night Sky/../../evil.txt": b"bad"})
+            self._send(200, body, "application/zip")
+        elif path == "/skydisc/no-overlay.tar.gz":
+            self._send(200, make_tar_gz(SKYDISC_TOP, {"README.md": "# no overlay\n"}), "application/gzip")
+        elif path == "/skydisc/missing-file.tar.gz":
+            body = make_skydisc_tar(drop=("overlay/system/skydisc/platforms.json",))
+            self._send(200, body, "application/gzip")
+        elif path == "/skydisc/unsafe.tar.gz":
+            body = make_skydisc_tar(files={"../escape.txt": "bad\n"})
+            self._send(200, body, "application/gzip")
+        elif path == "/xiso/extract-xiso_Linux.zip":
+            self._send(200, XISO_ZIP, "application/zip")
+        elif path == "/xiso/bad.zip":
+            self._send(200, b"not a zip at all")
+        elif path == "/sunset-repo.tar.gz":
+            self._send(200, make_sunset_archive(), "application/gzip")
+        elif path == "/sunset-bad.tar.gz":
+            self._send(200, make_tar_gz("batocera-sunset-main", {"README.md": "x"}), "application/gzip")
+        elif path == "/isIdle":
+            self._send(200, b"true")
+        elif path == "/reloadgames":
+            self._send(200, b"ok")
+        elif path.startswith("/api/repos/"):
+            repo = path[len("/api/repos/"):]
+            meta = REPO_META.get(repo)
+            if meta:
+                self._send(200, json.dumps(meta).encode(), "application/json")
+            else:
+                self._send(404, b'{"message": "Not Found"}', "application/json")
+        elif path.startswith("/codeload/"):
+            rest = path[len("/codeload/"):]
+            parts = rest.split("/tar.gz/refs/heads/", 1)
+            if len(parts) != 2:
+                self._send(404, b"not found")
+                return
+            repo, branch = parts
+            maker = REPO_ARCHIVES.get((repo, branch))
+            if maker is None:
+                self._send(404, b"not found")
+            else:
+                self._send(200, maker(), "application/gzip")
+        else:
+            self._send(404, b"not found")
+
+
+class ServerCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base_url = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        cls._old_github_api = core.GITHUB_API
+        cls._old_codeload = core.GITHUB_CODELOAD
+        cls._old_xiso_url = core.XISO_URL
+        cls._old_xiso_sha = core.XISO_SHA256
+        core.GITHUB_API = cls.base_url + "/api"
+        core.GITHUB_CODELOAD = cls.base_url + "/codeload"
+        core.XISO_URL = cls.base_url + "/xiso/extract-xiso_Linux.zip"
+        core.XISO_SHA256 = hashlib.sha256(XISO_ZIP).hexdigest()
+
+    @classmethod
+    def tearDownClass(cls):
+        core.GITHUB_API = cls._old_github_api
+        core.GITHUB_CODELOAD = cls._old_codeload
+        core.XISO_URL = cls._old_xiso_url
+        core.XISO_SHA256 = cls._old_xiso_sha
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.userdata = Path(self.tmp.name) / "userdata"
+        self.userdata.mkdir()
+        Handler.HITS.clear()
+        for name in (
+            "SUNSET_SKYDISC_ARCHIVE_URL", "SUNSET_XISO_URL", "SUNSET_XISO_SHA256",
+            "SUNSET_SKIP_XISO", "SUNSET_THEMES_DIR", "SUNSET_BATOCERA_SERVICES",
+            "SUNSET_ES_URL", "SUNSET_ARCHIVE_URL", "SUNSET_MEDIA_DIR",
+        ):
+            os.environ.pop(name, None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+
+class CoreTests(ServerCase):
+    def test_skydisc_install_uses_repo_archive_without_installer(self):
+        events = []
+        addon = core.run_install(
+            "skydisc", self.userdata, self.base_url,
+            lambda stage, done, total: events.append((stage, done, total)),
+        )
+        self.assertEqual(addon.key, "skydisc")
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        ud = self.userdata
+        scan = ud / "system/skydisc/bin/skydisc-scan"
+        self.assertIn("echo scan", scan.read_text())
+        self.assertEqual(oct(stat.S_IMODE(scan.stat().st_mode)), "0o755")
+        for name in ("skydisc-launch", "skydisc-builder", "xorriso", "extract-xiso"):
+            path = ud / "system/skydisc/bin" / name
+            self.assertTrue(path.is_file(), name)
+            self.assertEqual(oct(stat.S_IMODE(path.stat().st_mode)), "0o755", name)
+        self.assertEqual(oct(stat.S_IMODE((ud / "system/skydisc/lib/skydisc_common.py").stat().st_mode)), "0o644")
+        self.assertEqual(oct(stat.S_IMODE((ud / "system/skydisc/platforms.json").stat().st_mode)), "0o644")
+        self.assertEqual(oct(stat.S_IMODE((ud / "system/skydisc/licenses/xorriso-NOTICE.txt").stat().st_mode)), "0o644")
+        self.assertEqual(oct(stat.S_IMODE((ud / "system/services/skydisc_loader").stat().st_mode)), "0o755")
+        cfg = ud / "system/configs/emulationstation/es_systems_skydisc.cfg"
+        self.assertEqual(oct(stat.S_IMODE(cfg.stat().st_mode)), "0o644")
+        self.assertTrue((ud / "roms/skydisc/.keep").is_file())
+        self.assertIn("skydisc", (ud / "system/skydisc/theme/skydisc.svg").read_text())
+        self.assertEqual((ud / "system/skydisc/bin/extract-xiso").read_bytes(), XISO_BINARY)
+        license_file = ud / "system/skydisc/licenses/extract-xiso-LICENSE.TXT"
+        self.assertEqual(license_file.read_bytes(), XISO_LICENSE)
+        self.assertEqual(oct(stat.S_IMODE(license_file.stat().st_mode)), "0o644")
+        self.assertFalse((ud / "system/skydisc/.xiso-download").exists())
+        self.assertEqual(oct(stat.S_IMODE((ud / "system/skydisc").stat().st_mode)), "0o755")
+        stages = [event[0] for event in events]
+        for expected in (
+            "Downloading SkyDisc...", "Unpacking SkyDisc...",
+            "Installing SkyDisc files...", "Finishing SkyDisc setup...",
+            "Downloading extract-xiso...",
+        ):
+            self.assertIn(expected, stages)
+        self.assertTrue(any(total is None for _, _, total in events))
+        archive_hit = "/codeload/theskysanctum/batocera-skydisc/tar.gz/refs/heads/main"
+        self.assertEqual(Handler.HITS.count(archive_hit), 1)
+        self.assertEqual(Handler.HITS.count("/xiso/extract-xiso_Linux.zip"), 1)
+        self.assertFalse(any("install.sh" in hit for hit in Handler.HITS))
+        log = core.log_path(ud).read_text()
+        self.assertIn("SkyDisc: installing overlay into", log)
+        self.assertIn("SkyDisc: extract-xiso installed.", log)
+        self.assertIn("service registration skipped", log)
+        self.assertIn("Finished install: SkyDisc", log)
+        # No built-in Carbon theme on this test machine: the logo step warns.
+        self.assertIn("no SkyDisc system theme was installed", log)
+        self.assertFalse((ud / "roms/skydisc/theme.xml").exists())
+
+    def test_skydisc_replaces_old_files_and_cleans_bios(self):
+        old = self.userdata / "system/skydisc"
+        (old / "lib").mkdir(parents=True)
+        (old / "stale.txt").write_text("old")
+        marker = self.userdata / "bios-cleanup.txt"
+        helper = old / "lib/skydisc_bios.py"
+        helper.write_text(
+            "import os, sys\n"
+            f"open({str(marker)!r}, 'w').write("
+            "os.environ.get('SKYDISC_BIOS_DIR', '') + '|' + "
+            "os.environ.get('SKYDISC_BIOS_STATE', '') + '|' + ' '.join(sys.argv[1:]))\n"
+        )
+        core.run_install("skydisc", self.userdata, self.base_url)
+        self.assertFalse((old / "stale.txt").exists())
+        self.assertFalse((old / "lib/skydisc_bios.py").exists())
+        expected = (
+            f"{self.userdata / 'bios'}|{self.userdata / 'system/skydisc/bios-state.json'}|--cleanup"
+        )
+        self.assertEqual(marker.read_text(), expected)
+
+    def test_skydisc_system_theme_logo(self):
+        themes = Path(self.tmp.name) / "themes"
+        builtin = themes / core.BUILTIN_THEME
+        builtin.mkdir(parents=True)
+        (builtin / "theme.xml").write_text(
+            '<?xml version="1.0"?>\n<theme>\n'
+            '  <include>./includes/colors.xml</include>\n'
+            '  <text name="x">./texts/x.xml</text>\n</theme>\n'
+        )
+        wrapper = self.userdata / "system/configs/emulationstation/themes" / core.BUILTIN_THEME
+        wrapper.mkdir(parents=True)
+        (wrapper / ".skydisc-theme").write_text("old")
+        os.environ["SUNSET_THEMES_DIR"] = str(themes)
+        core.run_install("skydisc", self.userdata, self.base_url)
+        self.assertFalse(wrapper.exists())
+        target = self.userdata / "roms/skydisc/theme.xml"
+        text = target.read_text()
+        self.assertIn("skydisc-system-theme", text)
+        self.assertIn(str(builtin) + "/includes/colors.xml", text)
+        self.assertIn(str(builtin) + "/texts/x.xml", text)
+        self.assertEqual(oct(stat.S_IMODE(target.stat().st_mode)), "0o644")
+        root = ET.parse(target).getroot()
+        self.assertEqual(root.tag, "theme")
+        logo = root.find("./view[@name='system']/image[@name='logo']/path")
+        self.assertIsNotNone(logo)
+        self.assertEqual(logo.text, str(self.userdata / "system/skydisc/theme/skydisc.svg"))
+        self.assertIn("SkyDisc: system theme installed", core.log_path(self.userdata).read_text())
+
+    def test_skydisc_keeps_custom_system_theme(self):
+        themes = Path(self.tmp.name) / "themes"
+        builtin = themes / core.BUILTIN_THEME
+        builtin.mkdir(parents=True)
+        (builtin / "theme.xml").write_text("<theme/>")
+        roms = self.userdata / "roms/skydisc"
+        roms.mkdir(parents=True)
+        (roms / "theme.xml").write_text("<custom theme/>")
+        os.environ["SUNSET_THEMES_DIR"] = str(themes)
+        core.run_install("skydisc", self.userdata, self.base_url)
+        self.assertEqual((roms / "theme.xml").read_text(), "<custom theme/>")
+        self.assertIn(
+            "exists and was not made by SkyDisc; left unchanged",
+            core.log_path(self.userdata).read_text(),
+        )
+
+    def test_skydisc_service_registration(self):
+        calls = Path(self.tmp.name) / "services.log"
+        services = Path(self.tmp.name) / "batocera-services"
+        services.write_text(f"#!/bin/sh\necho \"$@\" >> '{calls}'\nexit 0\n")
+        os.chmod(services, 0o755)
+        old_ud, old_svc = core.DEFAULT_USERDATA, core.BATOCERA_SERVICES
+        core.DEFAULT_USERDATA = str(self.userdata)
+        core.BATOCERA_SERVICES = str(services)
+        os.environ["SUNSET_ES_URL"] = self.base_url
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+        finally:
+            core.DEFAULT_USERDATA, core.BATOCERA_SERVICES = old_ud, old_svc
+        self.assertEqual(calls.read_text().splitlines(), [
+            "stop skydisc_loader", "enable skydisc_loader", "start skydisc_loader",
+        ])
+        self.assertIn("/isIdle", Handler.HITS)
+        self.assertIn("/reloadgames", Handler.HITS)
+        self.assertIn(
+            "service skydisc_loader is enabled and started",
+            core.log_path(self.userdata).read_text(),
+        )
+
+    def test_skydisc_service_failure_is_reported(self):
+        calls = Path(self.tmp.name) / "services.log"
+        services = Path(self.tmp.name) / "batocera-services"
+        services.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$@\" >> '{calls}'\n"
+            "if [ \"$1\" = stop ]; then exit 1; fi\n"
+            "echo 'ERROR: service enable failed'\n"
+            "exit 1\n"
+        )
+        os.chmod(services, 0o755)
+        old_ud, old_svc = core.DEFAULT_USERDATA, core.BATOCERA_SERVICES
+        core.DEFAULT_USERDATA = str(self.userdata)
+        core.BATOCERA_SERVICES = str(services)
+        try:
+            with self.assertRaises(core.InstallError) as ctx:
+                core.run_install("skydisc", self.userdata, self.base_url)
+        finally:
+            core.DEFAULT_USERDATA, core.BATOCERA_SERVICES = old_ud, old_svc
+        self.assertIn("Cannot enable the SkyDisc service", str(ctx.exception))
+        self.assertIn("service enable failed", str(ctx.exception))
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("warning: Cannot stop the SkyDisc service", log)
+
+    def test_skydisc_bad_xiso_checksum_is_skipped(self):
+        old_sha = core.XISO_SHA256
+        core.XISO_SHA256 = "0" * 64
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+        finally:
+            core.XISO_SHA256 = old_sha
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        self.assertFalse((self.userdata / "system/skydisc/bin/extract-xiso").exists())
+        self.assertFalse((self.userdata / "system/skydisc/.xiso-download").exists())
+        self.assertIn("wrong checksum", core.log_path(self.userdata).read_text())
+
+    def test_skydisc_missing_xiso_does_not_fail_install(self):
+        old_url = core.XISO_URL
+        core.XISO_URL = self.base_url + "/missing-xiso.zip"
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+        finally:
+            core.XISO_URL = old_url
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        self.assertFalse((self.userdata / "system/skydisc/bin/extract-xiso").exists())
+        self.assertFalse((self.userdata / "system/skydisc/.xiso-download").exists())
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("cannot download extract-xiso", log)
+        self.assertIn("Finished install: SkyDisc", log)
+
+    def test_skydisc_bad_xiso_zip_does_not_fail_install(self):
+        old_url, old_sha = core.XISO_URL, core.XISO_SHA256
+        core.XISO_URL = self.base_url + "/xiso/bad.zip"
+        core.XISO_SHA256 = hashlib.sha256(b"not a zip at all").hexdigest()
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+        finally:
+            core.XISO_URL, core.XISO_SHA256 = old_url, old_sha
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        self.assertFalse((self.userdata / "system/skydisc/bin/extract-xiso").exists())
+        self.assertIn("cannot unpack extract-xiso", core.log_path(self.userdata).read_text())
+
+    def test_skydisc_skip_xiso(self):
+        os.environ["SUNSET_SKIP_XISO"] = "1"
+        core.run_install("skydisc", self.userdata, self.base_url)
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        self.assertFalse((self.userdata / "system/skydisc/bin/extract-xiso").exists())
+        self.assertNotIn("/xiso/extract-xiso_Linux.zip", Handler.HITS)
+        self.assertIn("extract-xiso download skipped", core.log_path(self.userdata).read_text())
+
+    def test_skydisc_download_error(self):
+        os.environ["SUNSET_SKYDISC_ARCHIVE_URL"] = self.base_url + "/missing-skydisc.tar.gz"
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install("skydisc", self.userdata, self.base_url)
+        message = str(ctx.exception)
+        self.assertIn("Cannot download SkyDisc from GitHub", message)
+        self.assertIn("HTTP 404", message)
+        self.assertFalse(core.is_installed("skydisc", self.userdata))
+
+    def test_skydisc_bad_archives_are_rejected(self):
+        cases = (
+            ("/skydisc/no-overlay.tar.gz", "has no overlay folder"),
+            ("/skydisc/missing-file.tar.gz", "missing overlay/system/skydisc/platforms.json"),
+            ("/skydisc/unsafe.tar.gz", "unsafe path"),
+        )
+        for path, message in cases:
+            with self.subTest(path=path):
+                os.environ["SUNSET_SKYDISC_ARCHIVE_URL"] = self.base_url + path
+                with self.assertRaises(core.InstallError) as ctx:
+                    core.run_install("skydisc", self.userdata, self.base_url)
+                self.assertIn(message, str(ctx.exception))
+                self.assertFalse(core.is_installed("skydisc", self.userdata))
+                self.assertFalse((Path(self.tmp.name) / "escape.txt").exists())
+
+    def test_remove_skydisc_files_theme_and_bios(self):
+        themes = Path(self.tmp.name) / "themes"
+        builtin = themes / core.BUILTIN_THEME
+        builtin.mkdir(parents=True)
+        (builtin / "theme.xml").write_text("<theme/>\n")
+        os.environ["SUNSET_THEMES_DIR"] = str(themes)
+        core.run_install("skydisc", self.userdata, self.base_url)
+        os.environ.pop("SUNSET_THEMES_DIR", None)
+        ud = self.userdata
+        self.assertTrue(core.is_installed("skydisc", ud))
+        self.assertTrue((ud / "roms/skydisc/theme.xml").is_file())
+        old = ud / "system/skydisc"
+        marker = ud / "bios-cleanup.txt"
+        (old / "lib/skydisc_bios.py").write_text(
+            "import os, sys\n"
+            f"open({str(marker)!r}, 'w').write("
+            "os.environ.get('SKYDISC_BIOS_DIR', '') + '|' + "
+            "os.environ.get('SKYDISC_BIOS_STATE', '') + '|' + ' '.join(sys.argv[1:]))\n"
+        )
+        wrapper = ud / "system/configs/emulationstation/themes" / core.BUILTIN_THEME
+        wrapper.mkdir(parents=True)
+        (wrapper / ".skydisc-theme").write_text("old")
+        other_wrapper = ud / "system/configs/emulationstation/themes/other-theme"
+        other_wrapper.mkdir(parents=True)
+        (other_wrapper / ".skydisc-theme").write_text("foreign")
+        plain_wrapper = ud / "system/configs/emulationstation/themes/plain"
+        plain_wrapper.mkdir(parents=True)
+        (plain_wrapper / "theme.xml").write_text("<theme/>")
+        source = ud / "system/skydisc/theme"
+        copied = [
+            ud / "themes/MyTheme/art/logos/skydisc.svg",
+            ud / "themes/MyTheme/images/logos/skydisc-w.svg",
+        ]
+        for dest, name in zip(copied, ("skydisc.svg", "skydisc-w.svg")):
+            dest.parent.mkdir(parents=True)
+            dest.write_bytes((source / name).read_bytes())
+        custom = ud / "themes/Mine/art/logos/skydisc.svg"
+        custom.parent.mkdir(parents=True)
+        custom.write_text("<svg>my logo</svg>\n")
+        roms = ud / "roms/skydisc"
+        (roms / ".theme.xml.skydisc-tmp").write_text("tmp")
+        (roms / "Game.skydisc").write_text("generated")
+        user_file = roms / "My Folder/note.txt"
+        user_file.parent.mkdir(parents=True)
+        user_file.write_text("keep")
+
+        addon = core.remove_addon("SkyDisc", ud)
+
+        self.assertEqual(addon.key, "skydisc")
+        self.assertFalse(core.is_installed("skydisc", ud))
+        self.assertFalse((ud / "system/skydisc").exists())
+        self.assertFalse((ud / "system/services/skydisc_loader").exists())
+        self.assertFalse(
+            (ud / "system/configs/emulationstation/es_systems_skydisc.cfg").exists()
+        )
+        self.assertFalse((roms / "theme.xml").exists())
+        self.assertFalse((roms / ".keep").exists())
+        self.assertFalse((roms / ".theme.xml.skydisc-tmp").exists())
+        self.assertFalse((roms / "Game.skydisc").exists())
+        self.assertEqual(user_file.read_text(), "keep")
+        self.assertFalse(wrapper.exists())
+        self.assertTrue((other_wrapper / ".skydisc-theme").is_file())
+        self.assertTrue((plain_wrapper / "theme.xml").is_file())
+        for dest in copied:
+            self.assertFalse(dest.exists(), dest)
+        self.assertEqual(custom.read_text(), "<svg>my logo</svg>\n")
+        expected = (
+            f"{ud / 'bios'}|{ud / 'system/skydisc/bios-state.json'}|--cleanup"
+        )
+        self.assertEqual(marker.read_text(), expected)
+        log = core.log_path(ud).read_text()
+        self.assertIn("Starting removal: SkyDisc", log)
+        self.assertIn("SkyDisc: system theme removed.", log)
+        self.assertIn("SkyDisc: old theme wrapper removed.", log)
+        self.assertIn("SkyDisc: removed 2 unchanged theme logo copies.", log)
+        self.assertIn("service removal skipped", log)
+        self.assertIn("Finished removal: SkyDisc", log)
+
+    def test_remove_skydisc_keeps_custom_theme_and_files(self):
+        ud = self.userdata
+        roms = ud / "roms/skydisc"
+        roms.mkdir(parents=True)
+        (roms / "theme.xml").write_text("<custom theme/>")
+        (roms / "notes.txt").write_text("mine")
+        wrapper = ud / "system/configs/emulationstation/themes" / core.BUILTIN_THEME
+        wrapper.mkdir(parents=True)
+        (wrapper / "theme.xml").write_text("<custom/>")
+        core.remove_addon(core.BUILTIN_BY_KEY["skydisc"], ud)
+        self.assertEqual((roms / "theme.xml").read_text(), "<custom theme/>")
+        self.assertEqual((roms / "notes.txt").read_text(), "mine")
+        self.assertTrue((wrapper / "theme.xml").is_file())
+        log = core.log_path(ud).read_text()
+        self.assertNotIn("SkyDisc: system theme removed.", log)
+        self.assertNotIn("old theme wrapper removed", log)
+
+    def test_remove_skydisc_on_batocera_services_and_mounts(self):
+        calls = Path(self.tmp.name) / "services.log"
+        services = Path(self.tmp.name) / "batocera-services"
+        services.write_text(f"#!/bin/sh\necho \"$@\" >> '{calls}'\nexit 0\n")
+        os.chmod(services, 0o755)
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        umount_log = Path(self.tmp.name) / "umount.log"
+        umount = bin_dir / "umount"
+        umount.write_text(f"#!/bin/sh\necho \"$@\" >> '{umount_log}'\nexit 0\n")
+        os.chmod(umount, 0o755)
+        media = Path(self.tmp.name) / "media"
+        mounts = [media / "skydisc-sr0", media / "skydisc-sr1"]
+        for mount in mounts:
+            mount.mkdir(parents=True)
+        other = media / "other"
+        other.mkdir()
+        old_ud, old_svc = core.DEFAULT_USERDATA, core.BATOCERA_SERVICES
+        old_path = os.environ.get("PATH", "")
+        core.DEFAULT_USERDATA = str(self.userdata)
+        core.BATOCERA_SERVICES = str(services)
+        os.environ["SUNSET_ES_URL"] = self.base_url
+        os.environ["SUNSET_MEDIA_DIR"] = str(media)
+        os.environ["PATH"] = str(bin_dir) + os.pathsep + old_path
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+            calls.unlink()
+            Handler.HITS.clear()
+            core.remove_addon("skydisc", self.userdata)
+        finally:
+            core.DEFAULT_USERDATA, core.BATOCERA_SERVICES = old_ud, old_svc
+            os.environ["PATH"] = old_path
+        self.assertEqual(calls.read_text().splitlines(), [
+            "stop skydisc_loader", "disable skydisc_loader",
+        ])
+        self.assertIn("/isIdle", Handler.HITS)
+        self.assertIn("/reloadgames", Handler.HITS)
+        umount_lines = umount_log.read_text().splitlines()
+        self.assertEqual(len(umount_lines), 2)
+        for mount, line in zip(mounts, umount_lines):
+            self.assertIn(str(mount), line)
+            self.assertFalse(mount.exists(), mount)
+        self.assertTrue(other.is_dir())
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("SkyDisc: service skydisc_loader stopped and disabled.", log)
+        self.assertIn("released optical mount", log)
+
+    def test_remove_skydisc_service_failure_continues(self):
+        calls = Path(self.tmp.name) / "services.log"
+        services = Path(self.tmp.name) / "batocera-services"
+        services.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$@\" >> '{calls}'\n"
+            "echo 'ERROR: service failed'\n"
+            "exit 1\n"
+        )
+        os.chmod(services, 0o755)
+        ud = self.userdata
+        (ud / "system/skydisc/bin").mkdir(parents=True)
+        (ud / "system/skydisc/bin/skydisc-scan").write_text("x")
+        (ud / "system/services").mkdir(parents=True)
+        (ud / "system/services/skydisc_loader").write_text("x")
+        old_ud, old_svc = core.DEFAULT_USERDATA, core.BATOCERA_SERVICES
+        core.DEFAULT_USERDATA = str(ud)
+        core.BATOCERA_SERVICES = str(services)
+        try:
+            core.remove_addon("skydisc", ud)
+        finally:
+            core.DEFAULT_USERDATA, core.BATOCERA_SERVICES = old_ud, old_svc
+        self.assertFalse((ud / "system/skydisc").exists())
+        self.assertFalse((ud / "system/services/skydisc_loader").exists())
+        log = core.log_path(ud).read_text()
+        self.assertIn("warning: Cannot stop the SkyDisc service", log)
+        self.assertIn("warning: Cannot disable the SkyDisc service", log)
+        self.assertNotIn("stopped and disabled.", log)
+
+    def test_remove_addon_errors_and_other_addons_stay(self):
+        self.assertTrue(core.can_remove(core.BUILTIN_BY_KEY["skydisc"]))
+        self.assertFalse(core.can_remove(core.BUILTIN_BY_KEY["nightsky"]))
+        self.assertFalse(core.can_remove(None))
+        with self.assertRaises(core.InstallError) as ctx:
+            core.remove_addon("nightsky", self.userdata)
+        self.assertIn("Night Sky cannot be removed from Sunset.", str(ctx.exception))
+        with self.assertRaises(core.InstallError) as ctx:
+            core.remove_addon("does-not-exist", self.userdata)
+        self.assertIn("Unknown add-on: does-not-exist", str(ctx.exception))
+        core.run_install("nightsky", self.userdata, self.base_url)
+        core.remove_addon("skydisc", self.userdata)
+        self.assertTrue(core.is_installed("nightsky", self.userdata))
+        self.assertFalse(core.is_installed("skydisc", self.userdata))
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("Starting removal: SkyDisc", log)
+        self.assertIn("Finished removal: SkyDisc", log)
+
+    def test_nightsky_install_and_update(self):
+        events = []
+        addon = core.run_install(
+            "nightsky", self.userdata, self.base_url,
+            lambda stage, done, total: events.append((stage, done, total)),
+        )
+        self.assertEqual(addon.key, "nightsky")
+        self.assertTrue(core.is_installed("nightsky", self.userdata))
+        theme = self.userdata / "themes" / "Night Sky"
+        self.assertIn("Night Sky", (theme / "theme.xml").read_text())
+        self.assertTrue((theme / "art/fonts/font.txt").is_file())
+        self.assertFalse((theme / "README.txt").exists())
+        self.assertEqual(oct(stat.S_IMODE((theme / "theme.xml").stat().st_mode)), "0o644")
+        self.assertEqual(oct(stat.S_IMODE(theme.stat().st_mode)), "0o755")
+        self.assertTrue(any(t == 4 for _, _, t in events if t))
+        self.assertFalse((self.userdata / "themes" / ".night-sky-staging").exists())
+        (theme / "stale.txt").write_text("old")
+        core.run_install("nightsky", self.userdata, self.base_url)
+        self.assertFalse((theme / "stale.txt").exists())
+        self.assertTrue((theme / "theme.xml").is_file())
+        self.assertEqual(sorted(p.name for p in (self.userdata / "themes").iterdir()), ["Night Sky"])
+
+    def test_nightsky_rejects_unexpected_file(self):
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install("nightsky", self.userdata, self.base_url + "/bad")
+        self.assertIn("unexpected file", str(ctx.exception))
+        self.assertFalse((self.userdata / "themes" / "Night Sky").exists())
+
+    def test_nightsky_rejects_zip_slip(self):
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install("nightsky", self.userdata, self.base_url + "/slip")
+        self.assertIn("unsafe path", str(ctx.exception))
+        self.assertFalse((self.userdata / "evil.txt").exists())
+        self.assertFalse((self.userdata / "themes" / "evil.txt").exists())
+
+    def test_nightsky_keeps_old_theme_on_failed_update(self):
+        core.run_install("nightsky", self.userdata, self.base_url)
+        theme = self.userdata / "themes" / "Night Sky"
+        (theme / "marker.txt").write_text("keep")
+        with self.assertRaises(core.InstallError):
+            core.run_install("nightsky", self.userdata, self.base_url + "/bad")
+        self.assertEqual((theme / "marker.txt").read_text(), "keep")
+
+    def test_nightsky_rejects_missing_theme_xml(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zf:
+            zf.writestr("README.txt", "x")
+            zf.writestr("Night Sky/art/a.txt", "a")
+        with zipfile.ZipFile(buffer) as zf:
+            with self.assertRaises(core.InstallError) as ctx:
+                core._theme_files(zf)
+        self.assertIn("theme.xml", str(ctx.exception))
+
+    def test_http_error_404(self):
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install("nightsky", self.userdata, self.base_url + "/missing")
+        self.assertIn("HTTP 404", str(ctx.exception))
+
+    def test_unreachable_server(self):
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install("nightsky", self.userdata, "http://127.0.0.1:9")
+        self.assertIn("Cannot reach", str(ctx.exception))
+
+    def test_unknown_addon(self):
+        with self.assertRaises(core.InstallError):
+            core.run_install("skyprofiles", self.userdata, self.base_url)
+
+    def test_builtin_categories(self):
+        catalog = core.load_catalog(self.userdata)
+        self.assertEqual([a.key for a in catalog], ["skydisc", "nightsky"])
+        groups = core.group_addons(catalog)
+        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes"])
+        self.assertEqual([a.key for a in groups[0][1]], ["skydisc"])
+        self.assertEqual([a.key for a in groups[1][1]], ["nightsky"])
+
+    def test_parse_repo_spec(self):
+        self.assertEqual(core.parse_repo_spec("theskysanctum/batocera-skydisc"),
+                         "theskysanctum/batocera-skydisc")
+        self.assertEqual(core.parse_repo_spec("https://github.com/acme/cool-theme/"),
+                         "acme/cool-theme")
+        self.assertEqual(core.parse_repo_spec("acme/cool-theme.git"), "acme/cool-theme")
+        for bad in ("", "owner", "a/b/c", "bad owner/repo", "owner/..", "owner/", "/repo"):
+            with self.assertRaises(core.InstallError, msg=bad):
+                core.parse_repo_spec(bad)
+
+    def test_add_repo_fetches_metadata_and_categories(self):
+        addon = core.add_repo(self.userdata, "acme/cool-theme", "themes")
+        self.assertEqual(addon.key, "github:acme/cool-theme")
+        self.assertEqual(addon.name, "Cool Theme")
+        self.assertEqual(addon.category, "Themes")
+        self.assertEqual(addon.branch, "main")
+        self.assertEqual(addon.description, "A cool theme for tests.")
+        self.assertTrue(core.repos_path(self.userdata).is_file())
+        groups = core.group_addons(core.load_catalog(self.userdata))
+        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes"])
+        self.assertEqual([a.key for a in groups[1][1]], ["nightsky", "github:acme/cool-theme"])
+        # A new category sorts after the built-in categories.
+        core.add_repo(self.userdata, "acme/broken-tool", "Tools")
+        groups = core.group_addons(core.load_catalog(self.userdata))
+        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes", "Tools"])
+        # Adding the same repo again moves it and does not make a duplicate.
+        moved = core.add_repo(self.userdata, "ACME/COOL-THEME", "Emulation")
+        self.assertEqual(moved.category, "Emulation")
+        self.assertEqual(moved.name, "Cool Theme")
+        groups = core.group_addons(core.load_catalog(self.userdata))
+        self.assertEqual([name for name, _ in groups], ["Discs & Drives", "Themes", "Emulation", "Tools"])
+        self.assertEqual(core.load_repo_records(self.userdata)[0]["category"], "Emulation")
+
+    def test_add_repo_without_metadata_uses_master_fallback(self):
+        addon = core.add_repo(self.userdata, "acme/fallback-repo", "Tools")
+        self.assertEqual(addon.name, "fallback-repo")
+        self.assertEqual(addon.branch, "")
+        self.assertIn("GitHub add-on repository", addon.description)
+        core.run_install(addon, self.userdata, self.base_url + "/missing")
+        self.assertTrue(core.is_installed(addon, self.userdata))
+        self.assertIn("fallback repo files",
+                      (self.userdata / "system/fallback-repo/installed.txt").read_text())
+        marker = core.repo_marker_path(self.userdata, "acme/fallback-repo")
+        self.assertTrue(marker.is_file())
+        self.assertIn("master", marker.read_text())
+
+    def test_github_install(self):
+        addon = core.add_repo(self.userdata, "acme/cool-theme", "Themes")
+        events = []
+        result = core.run_install(
+            addon, self.userdata, self.base_url,
+            lambda stage, done, total: events.append((stage, done, total)),
+        )
+        self.assertEqual(result.key, addon.key)
+        self.assertTrue(core.is_installed(addon, self.userdata))
+        self.assertIn("cool theme files",
+                      (self.userdata / "system/cool-theme/installed.txt").read_text())
+        stages = [event[0] for event in events]
+        self.assertTrue(any("Downloading Cool Theme" in s for s in stages))
+        self.assertTrue(any("Unpacking Cool Theme" in s for s in stages))
+        self.assertTrue(any("Running the install script of Cool Theme" in s for s in stages))
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("Cool Theme installed.", log)
+        self.assertIn("Finished install: Cool Theme", log)
+        self.assertTrue(core.repo_marker_path(self.userdata, "acme/cool-theme").is_file())
+
+    def test_github_installer_failure(self):
+        addon = core.add_repo(self.userdata, "acme/broken-tool", "Tools")
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install(addon, self.userdata, self.base_url)
+        message = str(ctx.exception)
+        self.assertIn("failed (exit code 3)", message)
+        self.assertIn("ERROR: simulated failure", message)
+        self.assertFalse(core.is_installed(addon, self.userdata))
+        self.assertFalse(core.repo_marker_path(self.userdata, "acme/broken-tool").exists())
+
+    def test_github_repo_without_installer(self):
+        addon = core.add_repo(self.userdata, "acme/no-installer", "Tools")
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install(addon, self.userdata, self.base_url)
+        self.assertIn("no install.sh", str(ctx.exception))
+        self.assertFalse(core.is_installed(addon, self.userdata))
+
+    def test_github_unsafe_archive_rejected(self):
+        addon = core.add_repo(self.userdata, "acme/unsafe", "Tools")
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install(addon, self.userdata, self.base_url)
+        self.assertIn("unsafe path", str(ctx.exception))
+        self.assertFalse(core.is_installed(addon, self.userdata))
+
+    def test_github_symlink_archive_rejected(self):
+        addon = core.add_repo(self.userdata, "acme/symlink", "Tools")
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install(addon, self.userdata, self.base_url)
+        self.assertIn("unsupported entry", str(ctx.exception))
+        self.assertFalse(core.is_installed(addon, self.userdata))
+
+    def test_github_repo_not_found(self):
+        addon = core.add_repo(self.userdata, "acme/missing-repo", "Tools")
+        with self.assertRaises(core.InstallError) as ctx:
+            core.run_install(addon, self.userdata, self.base_url)
+        self.assertIn("Cannot download acme/missing-repo from GitHub", str(ctx.exception))
+        self.assertFalse(core.is_installed(addon, self.userdata))
+
+    def test_remove_repo(self):
+        core.add_repo(self.userdata, "acme/cool-theme", "Themes")
+        self.assertTrue(core.remove_repo(self.userdata, "acme/cool-theme"))
+        self.assertEqual(core.load_repo_records(self.userdata), [])
+        self.assertEqual([a.key for a in core.load_catalog(self.userdata)], ["skydisc", "nightsky"])
+        self.assertFalse(core.remove_repo(self.userdata, "acme/cool-theme"))
+
+    def test_corrupt_repos_file_is_ignored(self):
+        path = core.repos_path(self.userdata)
+        path.parent.mkdir(parents=True)
+        path.write_text("{broken json", encoding="utf-8")
+        self.assertEqual(core.load_repo_records(self.userdata), [])
+        self.assertEqual(len(core.load_catalog(self.userdata)), 2)
+        self.assertIn("Cannot read", core.log_path(self.userdata).read_text())
+
+
+class InstallerTests(ServerCase):
+    def run_install(self, *args):
+        return subprocess.run(
+            ["sh", str(PROJECT / "install.sh"), *args],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+
+    def run_piped(self, script, *args, env_extra=None):
+        env = dict(os.environ)
+        env.pop("SUNSET_ARCHIVE_URL", None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            ["sh", "-s", "--", *args], input=script, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+            cwd=str(PROJECT),
+        )
+
+    def test_shell_scripts_parse(self):
+        for args in (
+            ["sh", "-n", str(PROJECT / "install.sh")],
+            ["bash", "-n", str(PROJECT / "install.sh")],
+            ["bash", "-n", str(PROJECT / "overlay/roms/ports/Sunset.sh")],
+        ):
+            result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_install_refuses_without_batocera(self):
+        result = self.run_install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("for Batocera", result.stdout)
+        self.assertFalse((self.userdata / "roms").exists())
+
+    def test_piped_install_and_uninstall(self):
+        script = (PROJECT / "install.sh").read_text()
+        archive = self.base_url + "/sunset-repo.tar.gz"
+        result = self.run_piped(
+            script, "--userdata", str(self.userdata),
+            env_extra={"SUNSET_ARCHIVE_URL": archive},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Downloading the Sunset overlay from " + archive, result.stdout)
+        self.assertIn("Downloaded.", result.stdout)
+        self.assertIn("Installed Sunset in", result.stdout)
+        ports = self.userdata / "roms" / "ports"
+        for rel in (
+            "Sunset.sh", "images/sunset.png",
+            ".data/sunset/sunset_core.py", ".data/sunset/sunset_ui.py",
+            ".data/sunset/background.png", ".data/sunset/fonts/Outfit-Bold.ttf",
+        ):
+            self.assertTrue((ports / rel).is_file(), rel)
+        self.assertEqual(oct(stat.S_IMODE((ports / "Sunset.sh").stat().st_mode)), "0o755")
+        self.assertIn("Sunset", (ports / "gamelist.xml").read_text())
+        self.assertFalse((ports / ".data/sunset/__pycache__").exists())
+        # Piped uninstall does not need the archive; a bad archive URL is fine.
+        result = self.run_piped(
+            script, "uninstall", "--userdata", str(self.userdata),
+            env_extra={"SUNSET_ARCHIVE_URL": self.base_url + "/missing-sunset.tar.gz"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Removed Sunset", result.stdout)
+        self.assertFalse((ports / "Sunset.sh").exists())
+        self.assertFalse((ports / ".data/sunset").exists())
+
+    def test_piped_install_download_error(self):
+        script = (PROJECT / "install.sh").read_text()
+        result = self.run_piped(
+            script, "--userdata", str(self.userdata),
+            env_extra={"SUNSET_ARCHIVE_URL": self.base_url + "/missing-sunset.tar.gz"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ERROR: cannot download Sunset from", result.stdout)
+        self.assertFalse((self.userdata / "roms/ports/Sunset.sh").exists())
+
+    def test_piped_install_bad_archive(self):
+        script = (PROJECT / "install.sh").read_text()
+        result = self.run_piped(
+            script, "--userdata", str(self.userdata),
+            env_extra={"SUNSET_ARCHIVE_URL": self.base_url + "/sunset-bad.tar.gz"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("has no overlay folder where expected", result.stdout)
+        self.assertFalse((self.userdata / "roms/ports/Sunset.sh").exists())
+
+    def test_install_merge_and_uninstall(self):
+        ports = self.userdata / "roms" / "ports"
+        ports.mkdir(parents=True)
+        existing = ('<?xml version="1.0"?>\n<gameList>\n'
+                    '  <game><path>./Other.sh</path><name>Other</name></game>\n</gameList>\n')
+        (ports / "gamelist.xml").write_text(existing)
+        (self.userdata / "themes" / "Night Sky").mkdir(parents=True)
+        (self.userdata / "themes" / "Night Sky" / "theme.xml").write_text("keep me")
+
+        result = self.run_install("--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        port = ports / "Sunset.sh"
+        self.assertTrue(port.is_file())
+        self.assertEqual(oct(stat.S_IMODE(port.stat().st_mode)), "0o755")
+        image = ports / "images" / "sunset.png"
+        self.assertTrue(image.is_file())
+        self.assertEqual(image.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        data = ports / ".data" / "sunset"
+        for name in ("sunset_core.py", "sunset_ui.py", "background.png",
+                     "fonts/Outfit-Bold.ttf", "fonts/OFL-DMSans.txt"):
+            self.assertTrue((data / name).is_file(), name)
+        self.assertEqual(oct(stat.S_IMODE((data / "sunset_ui.py").stat().st_mode)), "0o644")
+        self.assertFalse((data / "__pycache__").exists())
+
+        root = ET.parse(ports / "gamelist.xml").getroot()
+        games = root.findall("game")
+        self.assertEqual([g.findtext("path") for g in games], ["./Other.sh", "./Sunset.sh"])
+        mine = games[1]
+        self.assertEqual(mine.findtext("name"), "Sunset")
+        self.assertEqual(mine.findtext("image"), "./images/sunset.png")
+        self.assertEqual(mine.findtext("developer"), "The Sky Sanctum")
+        self.assertIn("SkyDisc", mine.findtext("desc"))
+
+        # A second install must not add a duplicate entry.
+        result = self.run_install("install", "--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        root = ET.parse(ports / "gamelist.xml").getroot()
+        self.assertEqual(len(root.findall("game")), 2)
+
+        # Uninstall removes the port and its entry, and keeps other games and add-ons.
+        result = self.run_install("uninstall", "--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(port.exists())
+        self.assertFalse(image.exists())
+        self.assertFalse(data.exists())
+        root = ET.parse(ports / "gamelist.xml").getroot()
+        self.assertEqual([g.findtext("path") for g in root.findall("game")], ["./Other.sh"])
+        self.assertTrue((self.userdata / "themes" / "Night Sky" / "theme.xml").is_file())
+
+    def test_invalid_gamelist_is_left_alone(self):
+        ports = self.userdata / "roms" / "ports"
+        ports.mkdir(parents=True)
+        bad = "<gameList><game>broken"
+        (ports / "gamelist.xml").write_text(bad)
+        result = self.run_install("--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("not valid XML", result.stdout)
+        self.assertEqual((ports / "gamelist.xml").read_text(), bad)
+        self.assertTrue((ports / "Sunset.sh").is_file())
+
+    def test_install_creates_new_gamelist(self):
+        result = self.run_install("--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        gamelist = self.userdata / "roms" / "ports" / "gamelist.xml"
+        self.assertIn("Sunset", gamelist.read_text())
+
+    def test_uninstall_does_not_create_gamelist(self):
+        result = self.run_install("uninstall", "--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse((self.userdata / "roms" / "ports" / "gamelist.xml").exists())
+
+    def test_uninstall_keeps_gamelist_without_entry(self):
+        ports = self.userdata / "roms" / "ports"
+        ports.mkdir(parents=True)
+        text = ('<?xml version="1.0"?>\n<gameList>\n'
+                '  <game><path>./Other.sh</path><name>Other</name></game>\n</gameList>\n')
+        (ports / "gamelist.xml").write_text(text)
+        result = self.run_install("uninstall", "--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((ports / "gamelist.xml").read_text(), text)
+
+    def test_port_launcher_runs_windowed(self):
+        result = self.run_install("--userdata", str(self.userdata))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        env = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+                   SUNSET_USERDATA=str(self.userdata))
+        proc = subprocess.Popen(
+            ["sh", str(self.userdata / "roms/ports/Sunset.sh"), "--windowed"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        try:
+            time.sleep(2.0)
+            self.assertIsNone(proc.poll(), proc.stdout.read() if proc.poll() is not None else "")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("Sunset 1.1 started", log)
+
+    def test_cli_add_and_remove_repo(self):
+        env = dict(
+            os.environ,
+            SUNSET_GITHUB_API=self.base_url + "/api",
+            SUNSET_GITHUB_CODELOAD=self.base_url + "/codeload",
+            SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+        )
+        script = str(APP_DIR / "sunset_ui.py")
+        result = subprocess.run(
+            [sys.executable, script, "--userdata", str(self.userdata),
+             "--add-repo", "acme/cool-theme", "--category", "themes"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Added acme/cool-theme to Themes: Cool Theme", result.stdout)
+        records = core.load_repo_records(self.userdata)
+        self.assertEqual(records[0]["repo"], "acme/cool-theme")
+        self.assertEqual(records[0]["category"], "Themes")
+        self.assertEqual(records[0]["branch"], "main")
+
+        result = subprocess.run(
+            [sys.executable, script, "--userdata", str(self.userdata),
+             "--remove-repo", "acme/cool-theme"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Removed acme/cool-theme", result.stdout)
+        self.assertEqual(core.load_repo_records(self.userdata), [])
+
+        result = subprocess.run(
+            [sys.executable, script, "--userdata", str(self.userdata),
+             "--add-repo", "not-a-repo"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("owner/repo", result.stdout)
+
+
+    def test_cli_remove_addon(self):
+        env = dict(
+            os.environ,
+            SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy",
+        )
+        script = str(APP_DIR / "sunset_ui.py")
+        result = subprocess.run(
+            [sys.executable, script, "--userdata", str(self.userdata),
+             "--remove-addon", "skydisc"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Removed SkyDisc.", result.stdout)
+        core.run_install("skydisc", self.userdata, self.base_url)
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        result = subprocess.run(
+            [sys.executable, script, "--userdata", str(self.userdata),
+             "--remove-addon", "SkyDisc"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Removed SkyDisc.", result.stdout)
+        self.assertFalse(core.is_installed("skydisc", self.userdata))
+        result = subprocess.run(
+            [sys.executable, script, "--userdata", str(self.userdata),
+             "--remove-addon", "nightsky"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Night Sky cannot be removed from Sunset.", result.stdout)
+        result = subprocess.run(
+            [sys.executable, script, "--userdata", str(self.userdata),
+             "--remove-addon", "nope"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unknown add-on: nope", result.stdout)
+
+
+class UiTests(ServerCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import pygame
+        cls.pygame = pygame
+        pygame.init()
+        cls.screen = pygame.display.set_mode((ui.WIDTH, ui.HEIGHT))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.pygame.quit()
+        super().tearDownClass()
+
+    def wait(self, app, timeout=15.0):
+        end = time.time() + timeout
+        while app.state == "busy" and time.time() < end:
+            app.update(0.05)
+            time.sleep(0.01)
+        self.assertNotEqual(app.state, "busy", "install did not finish in time")
+
+    def test_main_screen_and_navigation(self):
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        self.assertEqual(app.state, "main")
+        self.assertEqual(app.selected, 0)
+        self.assertEqual([row[2] for row in app.row_layout if row[0] == "header"],
+                         ["DISCS & DRIVES", "THEMES"])
+        self.assertFalse(app.installed["skydisc"])
+        self.assertFalse(app.installed["nightsky"])
+        app.draw()
+        self.assertEqual(app.max_scroll, 0)
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
+        self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
+        self.assertEqual(app.selected, 0)
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_UP))
+        self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYHATMOTION, hat=0, value=(0, 1)))
+        self.assertEqual(app.selected, 0)
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYHATMOTION, hat=0, value=(0, -1)))
+        self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_ESCAPE))
+        self.assertTrue(app.quit)
+
+    def test_joystick_axis_debounce(self):
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        down = self.pygame.event.Event(self.pygame.JOYAXISMOTION, axis=1, value=0.9)
+        app.handle_event(down)
+        self.assertEqual(app.selected, 1)
+        app.handle_event(down)
+        self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYAXISMOTION, axis=1, value=0.0))
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYAXISMOTION, axis=1, value=-0.9))
+        self.assertEqual(app.selected, 0)
+
+    def test_install_both_with_keys_and_gamepad(self):
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_RETURN))
+        self.assertEqual(app.state, "busy")
+        self.assertEqual(app.busy_addon.key, "skydisc")
+        app.draw()
+        self.wait(app)
+        self.assertEqual(app.state, "done", app.result_message)
+        self.assertEqual(app.result_title, "SkyDisc installed")
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        app.draw()
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_ESCAPE))
+        self.assertEqual(app.state, "main")
+        self.assertTrue(app.installed["skydisc"])
+        self.assertFalse(app.installed["nightsky"])
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYHATMOTION, hat=0, value=(0, -1)))
+        self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYBUTTONDOWN, button=0))
+        self.assertEqual(app.state, "busy")
+        self.assertEqual(app.busy_addon.key, "nightsky")
+        self.wait(app)
+        self.assertEqual(app.state, "done", app.result_message)
+        self.assertEqual(app.result_title, "Night Sky installed")
+        self.assertTrue(core.is_installed("nightsky", self.userdata))
+        app.handle_event(self.pygame.event.Event(self.pygame.JOYBUTTONDOWN, button=1))
+        self.assertEqual(app.state, "main")
+        self.assertTrue(app.installed["nightsky"])
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_RETURN))
+        self.wait(app)
+        self.assertEqual(app.state, "done")
+        app.draw()
+
+    def test_error_flow(self):
+        os.environ["SUNSET_SKYDISC_ARCHIVE_URL"] = self.base_url + "/missing-skydisc.tar.gz"
+        try:
+            app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+            app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_RETURN))
+            self.wait(app)
+        finally:
+            os.environ.pop("SUNSET_SKYDISC_ARCHIVE_URL", None)
+        self.assertEqual(app.state, "error")
+        self.assertEqual(app.result_title, "Install failed")
+        self.assertIn("Cannot download SkyDisc from GitHub", app.result_message)
+        self.assertIn("HTTP 404", app.result_message)
+        app.draw()
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_RETURN))
+        self.assertEqual(app.state, "main")
+        self.assertFalse(app.installed["skydisc"])
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("FAILED: Cannot download SkyDisc from GitHub", log)
+
+    def test_events_ignored_while_busy(self):
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_RETURN))
+        self.assertEqual(app.state, "busy")
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_ESCAPE))
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
+        self.assertFalse(app.quit)
+        self.assertEqual(app.selected, 0)
+        self.assertEqual(app.state, "busy")
+        self.wait(app)
+
+    def test_mouse_selects_and_clicks_install(self):
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.MOUSEBUTTONDOWN, button=1, pos=app.addon_rect(1).center))
+        self.assertEqual(app.selected, 1)
+        self.assertEqual(app.state, "main")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.MOUSEBUTTONDOWN, button=1, pos=app.button_rect(1).center))
+        self.assertEqual(app.state, "busy")
+        self.assertEqual(app.busy_addon.key, "nightsky")
+        self.wait(app)
+        self.assertEqual(app.state, "done")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.MOUSEBUTTONDOWN, button=1, pos=(10, 10)))
+        self.assertEqual(app.state, "main")
+        # A click outside the list area does not select an add-on.
+        app.selected = 0
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.MOUSEBUTTONDOWN, button=1, pos=(500, 690)))
+        self.assertEqual(app.selected, 0)
+
+    def test_categories_with_repos_and_scrolling(self):
+        core.add_repo(self.userdata, "acme/cool-theme", "themes")
+        core.add_repo(self.userdata, "acme/broken-tool", "Tools")
+        core.add_repo(self.userdata, "acme/fallback-repo", "Emulation")
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        self.assertEqual(
+            [row[2] for row in app.row_layout if row[0] == "header"],
+            ["DISCS & DRIVES", "THEMES", "EMULATION", "TOOLS"],
+        )
+        self.assertEqual([a.key for a in app.addons], [
+            "skydisc", "nightsky", "github:acme/cool-theme",
+            "github:acme/fallback-repo", "github:acme/broken-tool",
+        ])
+        self.assertGreater(app.max_scroll, 0)
+        app.draw()
+        # Mouse wheel scrolls the list, clamped to its bounds.
+        app.handle_event(self.pygame.event.Event(self.pygame.MOUSEWHEEL, y=-1))
+        self.assertEqual(app.scroll, 72)
+        app.handle_event(self.pygame.event.Event(self.pygame.MOUSEWHEEL, y=1))
+        self.assertEqual(app.scroll, 0)
+        # Keyboard selection scrolls the selected card into view.
+        for _ in range(4):
+            app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
+        self.assertEqual(app.selected, 4)
+        self.assertGreater(app.scroll, 0)
+        rect = app.addon_rect(4)
+        self.assertGreaterEqual(rect.top, ui.VIEW_TOP)
+        self.assertLessEqual(rect.bottom, ui.VIEW_BOTTOM)
+        app.draw()
+        # Select the repo in Themes and install it with the mouse button.
+        app.selected = 2
+        app.ensure_visible()
+        app.draw()
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.MOUSEBUTTONDOWN, button=1, pos=app.button_rect(2).center))
+        self.assertEqual(app.state, "busy")
+        self.assertEqual(app.busy_addon.target, "acme/cool-theme")
+        self.wait(app)
+        self.assertEqual(app.state, "done", app.result_message)
+        self.assertEqual(app.result_title, "Cool Theme installed")
+        self.assertTrue(app.installed["github:acme/cool-theme"])
+        self.assertTrue(core.repo_marker_path(self.userdata, "acme/cool-theme").is_file())
+        app.draw()
+        app.handle_event(self.pygame.event.Event(self.pygame.KEYDOWN, key=self.pygame.K_ESCAPE))
+        self.assertEqual(app.state, "main")
+
+    def test_remove_skydisc_mouse_confirm_cancel_and_done(self):
+        core.run_install("skydisc", self.userdata, self.base_url)
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        self.assertTrue(app.installed["skydisc"])
+        remove_btn = app.remove_button_rect(0)
+        self.assertIsNotNone(remove_btn)
+        self.assertIsNone(app.remove_button_rect(1))
+        self.assertTrue(app.addon_rect(0).contains(remove_btn))
+        app.draw()
+
+        def click(rect):
+            return self.pygame.event.Event(
+                self.pygame.MOUSEBUTTONDOWN, button=1, pos=rect.center
+            )
+
+        app.handle_event(click(remove_btn))
+        self.assertEqual(app.state, "confirm")
+        self.assertEqual(app.confirm_addon.key, "skydisc")
+        self.assertTrue(app.installed["skydisc"])
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
+        self.assertEqual(app.state, "confirm")
+        self.assertEqual(app.selected, 0)
+        app.draw()
+        panel, lines, confirm_btn, cancel_btn = app.confirm_rects()
+        self.assertTrue(panel.contains(confirm_btn))
+        self.assertTrue(panel.contains(cancel_btn))
+        self.assertTrue(1 <= len(lines) <= 4)
+        app.handle_event(click(cancel_btn))
+        self.assertEqual(app.state, "main")
+        self.assertIsNone(app.confirm_addon)
+        self.assertTrue(app.installed["skydisc"])
+        app.handle_event(click(remove_btn))
+        self.assertEqual(app.state, "confirm")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.MOUSEBUTTONDOWN, button=1, pos=(5, 5)))
+        self.assertEqual(app.state, "main")
+        app.handle_event(click(remove_btn))
+        self.assertEqual(app.state, "confirm")
+        app.handle_event(click(confirm_btn))
+        self.assertEqual(app.state, "busy")
+        self.assertEqual(app.action, "remove")
+        self.assertEqual(app.busy_addon.key, "skydisc")
+        app.draw()
+        self.wait(app)
+        self.assertEqual(app.state, "done", app.result_message)
+        self.assertEqual(app.result_title, "SkyDisc removed")
+        self.assertIn("SkyDisc", app.result_message)
+        self.assertFalse(app.installed["skydisc"])
+        self.assertFalse(core.is_installed("skydisc", self.userdata))
+        self.assertIsNone(app.remove_button_rect(0))
+        app.draw()
+        app.handle_event(click(self.pygame.Rect(10, 10, 2, 2)))
+        self.assertEqual(app.state, "main")
+
+    def test_remove_skydisc_keyboard_and_gamepad(self):
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_DELETE))
+        self.assertEqual(app.state, "main")
+        core.run_install("skydisc", self.userdata, self.base_url)
+        core.run_install("nightsky", self.userdata, self.base_url)
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_DELETE))
+        self.assertEqual(app.state, "confirm")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_ESCAPE))
+        self.assertEqual(app.state, "main")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_DELETE))
+        self.assertEqual(app.state, "confirm")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.JOYBUTTONDOWN, button=1))
+        self.assertEqual(app.state, "main")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.JOYBUTTONDOWN, button=2))
+        self.assertEqual(app.state, "confirm")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.JOYBUTTONDOWN, button=0))
+        self.assertEqual(app.state, "busy")
+        self.assertEqual(app.action, "remove")
+        self.wait(app)
+        self.assertEqual(app.state, "done")
+        self.assertEqual(app.result_title, "SkyDisc removed")
+        self.assertFalse(app.installed["skydisc"])
+        self.assertTrue(app.installed["nightsky"])
+        self.assertTrue(core.is_installed("nightsky", self.userdata))
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.JOYBUTTONDOWN, button=1))
+        self.assertEqual(app.state, "main")
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_DOWN))
+        self.assertEqual(app.selected, 1)
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_DELETE))
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.JOYBUTTONDOWN, button=2))
+        self.assertEqual(app.state, "main")
+        self.assertTrue(app.installed["nightsky"])
+
+    def test_remove_error_flow(self):
+        core.run_install("skydisc", self.userdata, self.base_url)
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        original = core.remove_addon
+
+        def fail(addon, userdata):
+            raise core.InstallError("simulated removal failure")
+
+        core.remove_addon = fail
+        try:
+            app.handle_event(self.pygame.event.Event(
+                self.pygame.KEYDOWN, key=self.pygame.K_DELETE))
+            app.handle_event(self.pygame.event.Event(
+                self.pygame.KEYDOWN, key=self.pygame.K_RETURN))
+            self.wait(app)
+        finally:
+            core.remove_addon = original
+        self.assertEqual(app.state, "error")
+        self.assertEqual(app.result_title, "Remove failed")
+        self.assertIn("simulated removal failure", app.result_message)
+        app.draw()
+        app.handle_event(self.pygame.event.Event(
+            self.pygame.KEYDOWN, key=self.pygame.K_RETURN))
+        self.assertEqual(app.state, "main")
+        self.assertTrue(app.installed["skydisc"])
+        self.assertIsNotNone(app.remove_button_rect(0))
+
+    def test_update_badge_after_install(self):
+        core.run_install("nightsky", self.userdata, self.base_url)
+        app = ui.AddonsApp(self.userdata, self.base_url, self.screen)
+        self.assertTrue(app.installed["nightsky"])
+        self.assertFalse(app.installed["skydisc"])
+
+
+if __name__ == "__main__":
+    unittest.main()
