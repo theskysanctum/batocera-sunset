@@ -47,6 +47,8 @@ SKYDISC_FILES = {
     "overlay/system/skydisc/licenses/xorriso-NOTICE.txt": "xorriso notice\n",
     "overlay/system/skydisc/theme/skydisc.svg": "<svg>skydisc</svg>\n",
     "overlay/system/skydisc/theme/skydisc-w.svg": "<svg>skydisc-w</svg>\n",
+    "overlay/system/skydisc/theme/skydisc.png": "PNG skydisc\n",
+    "overlay/system/skydisc/theme/skydisc-w.png": "PNG skydisc-w\n",
     "overlay/system/services/skydisc_loader": "#!/bin/bash\n# fake service\n",
     "overlay/system/configs/emulationstation/es_systems_skydisc.cfg": "<systemList/>\n",
     "overlay/roms/skydisc/.keep": "",
@@ -347,7 +349,7 @@ class ServerCase(unittest.TestCase):
             "SUNSET_SKYDISC_ARCHIVE_URL", "SUNSET_XISO_URL", "SUNSET_XISO_SHA256",
             "SUNSET_SKIP_XISO", "SUNSET_THEMES_DIR", "SUNSET_BATOCERA_SERVICES",
             "SUNSET_ES_URL", "SUNSET_ARCHIVE_URL", "SUNSET_MEDIA_DIR",
-            "SUNSET_RGSX_URL",
+            "SUNSET_RGSX_URL", "SUNSET_SAVE_OVERLAY",
         ):
             os.environ.pop(name, None)
 
@@ -403,8 +405,8 @@ class CoreTests(ServerCase):
         self.assertIn("SkyDisc: extract-xiso installed.", log)
         self.assertIn("service registration skipped", log)
         self.assertIn("Finished install: SkyDisc", log)
-        # No built-in Carbon theme on this test machine: the logo step warns.
-        self.assertIn("no SkyDisc system theme was installed", log)
+        # No themes on this test machine: the logo step warns.
+        self.assertIn("no theme logo folders were found", log)
         self.assertFalse((ud / "roms/skydisc/theme.xml").exists())
 
     def test_skydisc_replaces_old_files_and_cleans_bios(self):
@@ -427,33 +429,120 @@ class CoreTests(ServerCase):
         )
         self.assertEqual(marker.read_text(), expected)
 
-    def test_skydisc_system_theme_logo(self):
-        themes = Path(self.tmp.name) / "themes"
-        builtin = themes / core.BUILTIN_THEME
-        builtin.mkdir(parents=True)
-        (builtin / "theme.xml").write_text(
-            '<?xml version="1.0"?>\n<theme>\n'
-            '  <include>./includes/colors.xml</include>\n'
-            '  <text name="x">./texts/x.xml</text>\n</theme>\n'
-        )
+    def test_skydisc_installs_logos_in_all_themes_without_theme_override(self):
+        root = Path(self.tmp.name)
+        system_themes = root / "system-themes"
+        carbon_logos = system_themes / "es-theme-carbon/art/logos"
+        carbon_jp = carbon_logos / "jp"
+        night_logos = self.userdata / "themes/Night Sky/art/logos"
+        clean_ui = self.userdata / "themes/Clean UI/tema/loghi/cleanui"
+        clean_classic = self.userdata / "themes/Clean UI/tema/loghi/classic"
+        clean_controllers = self.userdata / "themes/Clean UI/tema/controllers"
+        custom_dir = self.userdata / "themes/Mine/art/logos"
+        svg_probes = ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg", "psx.svg")
+        png_probes = ("ports.png", "snes.png", "nes.png", "megadrive.png", "psx.png")
+        for folder, names in (
+            (carbon_logos, svg_probes + ("ports.png", "snes.png")),
+            (carbon_jp, svg_probes),
+            (night_logos, svg_probes),
+            (clean_ui, svg_probes),
+            (clean_classic, png_probes),
+            (clean_controllers, svg_probes),
+            (custom_dir, svg_probes),
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (folder / name).write_text("probe\n")
+        svg = SKYDISC_FILES["overlay/system/skydisc/theme/skydisc.svg"].encode()
+        svg_w = SKYDISC_FILES["overlay/system/skydisc/theme/skydisc-w.svg"].encode()
+        png = SKYDISC_FILES["overlay/system/skydisc/theme/skydisc.png"].encode()
+        png_w = SKYDISC_FILES["overlay/system/skydisc/theme/skydisc-w.png"].encode()
+        (night_logos / "skydisc.svg").write_bytes(svg)
+        (custom_dir / "skydisc.svg").write_text("<svg>my custom logo</svg>\n")
         wrapper = self.userdata / "system/configs/emulationstation/themes" / core.BUILTIN_THEME
         wrapper.mkdir(parents=True)
         (wrapper / ".skydisc-theme").write_text("old")
-        os.environ["SUNSET_THEMES_DIR"] = str(themes)
-        core.run_install("skydisc", self.userdata, self.base_url)
+        roms = self.userdata / "roms/skydisc"
+        roms.mkdir(parents=True)
+        (roms / "theme.xml").write_text(
+            "<!-- skydisc-system-theme: old -->\n"
+            "<theme><formatVersion>7</formatVersion></theme>\n"
+        )
+        overlay_log = root / "overlay.log"
+        overlay = root / "batocera-save-overlay"
+        overlay.write_text(
+            f"#!/bin/sh\necho saved >> '{overlay_log}'\necho 'Success.'\n"
+        )
+        os.chmod(overlay, 0o755)
+        os.environ["SUNSET_THEMES_DIR"] = str(system_themes)
+        os.environ["SUNSET_SAVE_OVERLAY"] = str(overlay)
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+        finally:
+            os.environ.pop("SUNSET_THEMES_DIR", None)
+            os.environ.pop("SUNSET_SAVE_OVERLAY", None)
+        self.assertFalse((roms / "theme.xml").exists())
         self.assertFalse(wrapper.exists())
-        target = self.userdata / "roms/skydisc/theme.xml"
-        text = target.read_text()
-        self.assertIn("skydisc-system-theme", text)
-        self.assertIn(str(builtin) + "/includes/colors.xml", text)
-        self.assertIn(str(builtin) + "/texts/x.xml", text)
-        self.assertEqual(oct(stat.S_IMODE(target.stat().st_mode)), "0o644")
-        root = ET.parse(target).getroot()
-        self.assertEqual(root.tag, "theme")
-        logo = root.find("./view[@name='system']/image[@name='logo']/path")
-        self.assertIsNotNone(logo)
-        self.assertEqual(logo.text, str(self.userdata / "system/skydisc/theme/skydisc.svg"))
-        self.assertIn("SkyDisc: system theme installed", core.log_path(self.userdata).read_text())
+        self.assertEqual((carbon_logos / "skydisc.svg").read_bytes(), svg)
+        self.assertEqual((carbon_logos / "skydisc-w.svg").read_bytes(), svg_w)
+        self.assertEqual((carbon_logos / "skydisc.png").read_bytes(), png)
+        self.assertEqual((carbon_logos / "skydisc-w.png").read_bytes(), png_w)
+        self.assertEqual(
+            oct(stat.S_IMODE((carbon_logos / "skydisc.svg").stat().st_mode)), "0o644"
+        )
+        self.assertFalse((carbon_jp / "skydisc.svg").exists())
+        self.assertEqual((night_logos / "skydisc.svg").read_bytes(), svg)
+        self.assertEqual((night_logos / "skydisc-w.svg").read_bytes(), svg_w)
+        self.assertFalse((night_logos / "skydisc.png").exists())
+        self.assertEqual((clean_ui / "skydisc.svg").read_bytes(), svg)
+        self.assertEqual((clean_ui / "skydisc-w.svg").read_bytes(), svg_w)
+        self.assertFalse((clean_ui / "skydisc.png").exists())
+        self.assertEqual((clean_classic / "skydisc.png").read_bytes(), png)
+        self.assertEqual((clean_classic / "skydisc-w.png").read_bytes(), png_w)
+        self.assertFalse((clean_classic / "skydisc.svg").exists())
+        self.assertFalse((clean_controllers / "skydisc.svg").exists())
+        self.assertEqual((custom_dir / "skydisc.svg").read_text(), "<svg>my custom logo</svg>\n")
+        self.assertEqual((custom_dir / "skydisc-w.svg").read_bytes(), svg_w)
+        self.assertEqual(overlay_log.read_text().splitlines(), ["saved"])
+        manifest = json.loads(
+            (self.userdata / "system/skydisc-theme-copies.json").read_text()
+        )["copies"]
+        self.assertEqual(len(manifest), 10)
+        recorded = {Path(item["path"]): item["system"] for item in manifest}
+        self.assertTrue(recorded[carbon_logos / "skydisc.svg"])
+        self.assertFalse(recorded[night_logos / "skydisc-w.svg"])
+        self.assertNotIn(night_logos / "skydisc.svg", recorded)
+        self.assertNotIn(custom_dir / "skydisc.svg", recorded)
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("old system theme override removed; the selected theme is used", log)
+        self.assertIn("old theme wrapper removed", log)
+        self.assertIn("installed 10 logo copies", log)
+        self.assertIn("saved the Batocera overlay", log)
+        self.assertIn("Success.", log)
+
+    def test_skydisc_overlay_save_failure_is_a_warning(self):
+        root = Path(self.tmp.name)
+        logos = root / "system-themes/es-theme-carbon/art/logos"
+        logos.mkdir(parents=True)
+        for name in ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg"):
+            (logos / name).write_text("probe\n")
+        overlay = root / "batocera-save-overlay"
+        overlay.write_text("#!/bin/sh\necho 'ERROR: overlay busy'\nexit 1\n")
+        os.chmod(overlay, 0o755)
+        os.environ["SUNSET_THEMES_DIR"] = str(root / "system-themes")
+        os.environ["SUNSET_SAVE_OVERLAY"] = str(overlay)
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+        finally:
+            os.environ.pop("SUNSET_THEMES_DIR", None)
+            os.environ.pop("SUNSET_SAVE_OVERLAY", None)
+        self.assertTrue(core.is_installed("skydisc", self.userdata))
+        self.assertTrue((logos / "skydisc.svg").is_file())
+        self.assertFalse((self.userdata / "roms/skydisc/theme.xml").exists())
+        log = core.log_path(self.userdata).read_text()
+        self.assertIn("batocera-save-overlay failed (exit code 1)", log)
+        self.assertIn("ERROR: overlay busy", log)
+        self.assertIn("Finished install: SkyDisc", log)
 
     def test_skydisc_keeps_custom_system_theme(self):
         themes = Path(self.tmp.name) / "themes"
@@ -589,56 +678,81 @@ class CoreTests(ServerCase):
                 self.assertFalse((Path(self.tmp.name) / "escape.txt").exists())
 
     def test_remove_skydisc_files_theme_and_bios(self):
-        themes = Path(self.tmp.name) / "themes"
-        builtin = themes / core.BUILTIN_THEME
-        builtin.mkdir(parents=True)
-        (builtin / "theme.xml").write_text("<theme/>\n")
+        root = Path(self.tmp.name)
+        themes = root / "themes"
+        builtin_logos = themes / core.BUILTIN_THEME / "art/logos"
+        builtin_logos.mkdir(parents=True)
+        for name in ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg"):
+            (builtin_logos / name).write_text("probe\n")
+        night_logos = self.userdata / "themes/Night Sky/art/logos"
+        night_logos.mkdir(parents=True)
+        for name in ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg"):
+            (night_logos / name).write_text("probe\n")
+        svg = SKYDISC_FILES["overlay/system/skydisc/theme/skydisc.svg"]
+        (night_logos / "skydisc.svg").write_text(svg)
+        mine_logos = self.userdata / "themes/Mine/art/logos"
+        mine_logos.mkdir(parents=True)
+        for name in ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg"):
+            (mine_logos / name).write_text("probe\n")
+        (mine_logos / "skydisc.svg").write_text("<svg>my logo</svg>\n")
+        overlay_log = root / "overlay.log"
+        overlay = root / "batocera-save-overlay"
+        overlay.write_text(f"#!/bin/sh\necho saved >> '{overlay_log}'\n")
+        os.chmod(overlay, 0o755)
         os.environ["SUNSET_THEMES_DIR"] = str(themes)
-        core.run_install("skydisc", self.userdata, self.base_url)
-        os.environ.pop("SUNSET_THEMES_DIR", None)
-        ud = self.userdata
-        self.assertTrue(core.is_installed("skydisc", ud))
-        self.assertTrue((ud / "roms/skydisc/theme.xml").is_file())
-        old = ud / "system/skydisc"
-        marker = ud / "bios-cleanup.txt"
-        (old / "lib/skydisc_bios.py").write_text(
-            "import os, sys\n"
-            f"open({str(marker)!r}, 'w').write("
-            "os.environ.get('SKYDISC_BIOS_DIR', '') + '|' + "
-            "os.environ.get('SKYDISC_BIOS_STATE', '') + '|' + ' '.join(sys.argv[1:]))\n"
-        )
-        wrapper = ud / "system/configs/emulationstation/themes" / core.BUILTIN_THEME
-        wrapper.mkdir(parents=True)
-        (wrapper / ".skydisc-theme").write_text("old")
-        other_wrapper = ud / "system/configs/emulationstation/themes/other-theme"
-        other_wrapper.mkdir(parents=True)
-        (other_wrapper / ".skydisc-theme").write_text("foreign")
-        plain_wrapper = ud / "system/configs/emulationstation/themes/plain"
-        plain_wrapper.mkdir(parents=True)
-        (plain_wrapper / "theme.xml").write_text("<theme/>")
-        source = ud / "system/skydisc/theme"
-        copied = [
-            ud / "themes/MyTheme/art/logos/skydisc.svg",
-            ud / "themes/MyTheme/images/logos/skydisc-w.svg",
-        ]
-        for dest, name in zip(copied, ("skydisc.svg", "skydisc-w.svg")):
-            dest.parent.mkdir(parents=True)
-            dest.write_bytes((source / name).read_bytes())
-        custom = ud / "themes/Mine/art/logos/skydisc.svg"
-        custom.parent.mkdir(parents=True)
-        custom.write_text("<svg>my logo</svg>\n")
-        roms = ud / "roms/skydisc"
-        (roms / ".theme.xml.skydisc-tmp").write_text("tmp")
-        (roms / "Game.skydisc").write_text("generated")
-        user_file = roms / "My Folder/note.txt"
-        user_file.parent.mkdir(parents=True)
-        user_file.write_text("keep")
+        os.environ["SUNSET_SAVE_OVERLAY"] = str(overlay)
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+            ud = self.userdata
+            self.assertTrue(core.is_installed("skydisc", ud))
+            self.assertFalse((ud / "roms/skydisc/theme.xml").exists())
+            self.assertTrue((builtin_logos / "skydisc.svg").is_file())
+            self.assertTrue((builtin_logos / "skydisc-w.svg").is_file())
+            self.assertTrue((night_logos / "skydisc-w.svg").is_file())
+            self.assertTrue((mine_logos / "skydisc-w.svg").is_file())
+            self.assertTrue((ud / "system/skydisc-theme-copies.json").is_file())
+            self.assertEqual(overlay_log.read_text().splitlines(), ["saved"])
+            # A user edit to an installed copy makes it the user's file.
+            (night_logos / "skydisc-w.svg").write_text("<svg>edited</svg>\n")
+            manual = ud / "themes/MyTheme/art/logos/skydisc.svg"
+            manual.parent.mkdir(parents=True)
+            manual.write_text(svg)
+            old = ud / "system/skydisc"
+            marker = ud / "bios-cleanup.txt"
+            (old / "lib/skydisc_bios.py").write_text(
+                "import os, sys\n"
+                f"open({str(marker)!r}, 'w').write("
+                "os.environ.get('SKYDISC_BIOS_DIR', '') + '|' + "
+                "os.environ.get('SKYDISC_BIOS_STATE', '') + '|' + ' '.join(sys.argv[1:]))\n"
+            )
+            wrapper = ud / "system/configs/emulationstation/themes" / core.BUILTIN_THEME
+            wrapper.mkdir(parents=True)
+            (wrapper / ".skydisc-theme").write_text("old")
+            other_wrapper = ud / "system/configs/emulationstation/themes/other-theme"
+            other_wrapper.mkdir(parents=True)
+            (other_wrapper / ".skydisc-theme").write_text("foreign")
+            plain_wrapper = ud / "system/configs/emulationstation/themes/plain"
+            plain_wrapper.mkdir(parents=True)
+            (plain_wrapper / "theme.xml").write_text("<theme/>")
+            roms = ud / "roms/skydisc"
+            (roms / "theme.xml").write_text(
+                "<!-- skydisc-system-theme: old -->\n<theme/>\n"
+            )
+            (roms / ".theme.xml.skydisc-tmp").write_text("tmp")
+            (roms / "Game.skydisc").write_text("generated")
+            user_file = roms / "My Folder/note.txt"
+            user_file.parent.mkdir(parents=True)
+            user_file.write_text("keep")
 
-        addon = core.remove_addon("SkyDisc", ud)
+            addon = core.remove_addon("SkyDisc", ud)
+        finally:
+            os.environ.pop("SUNSET_THEMES_DIR", None)
+            os.environ.pop("SUNSET_SAVE_OVERLAY", None)
 
         self.assertEqual(addon.key, "skydisc")
         self.assertFalse(core.is_installed("skydisc", ud))
         self.assertFalse((ud / "system/skydisc").exists())
+        self.assertFalse((ud / "system/skydisc-theme-copies.json").exists())
         self.assertFalse((ud / "system/services/skydisc_loader").exists())
         self.assertFalse(
             (ud / "system/configs/emulationstation/es_systems_skydisc.cfg").exists()
@@ -651,9 +765,15 @@ class CoreTests(ServerCase):
         self.assertFalse(wrapper.exists())
         self.assertTrue((other_wrapper / ".skydisc-theme").is_file())
         self.assertTrue((plain_wrapper / "theme.xml").is_file())
-        for dest in copied:
-            self.assertFalse(dest.exists(), dest)
-        self.assertEqual(custom.read_text(), "<svg>my logo</svg>\n")
+        self.assertFalse((builtin_logos / "skydisc.svg").exists())
+        self.assertFalse((builtin_logos / "skydisc-w.svg").exists())
+        self.assertTrue((builtin_logos / "ports.svg").is_file())
+        self.assertFalse((mine_logos / "skydisc-w.svg").exists())
+        self.assertEqual((mine_logos / "skydisc.svg").read_text(), "<svg>my logo</svg>\n")
+        self.assertEqual((night_logos / "skydisc.svg").read_text(), svg)
+        self.assertEqual((night_logos / "skydisc-w.svg").read_text(), "<svg>edited</svg>\n")
+        self.assertEqual(manual.read_text(), svg)
+        self.assertEqual(overlay_log.read_text().splitlines(), ["saved", "saved"])
         expected = (
             f"{ud / 'bios'}|{ud / 'system/skydisc/bios-state.json'}|--cleanup"
         )
@@ -662,7 +782,8 @@ class CoreTests(ServerCase):
         self.assertIn("Starting removal: SkyDisc", log)
         self.assertIn("SkyDisc: system theme removed.", log)
         self.assertIn("SkyDisc: old theme wrapper removed.", log)
-        self.assertIn("SkyDisc: removed 2 unchanged theme logo copies.", log)
+        self.assertIn("SkyDisc: removed 3 unchanged theme logo copies.", log)
+        self.assertIn("saved the Batocera overlay for built-in theme logo copies.", log)
         self.assertIn("service removal skipped", log)
         self.assertIn("Finished removal: SkyDisc", log)
 

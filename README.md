@@ -229,12 +229,14 @@ SkyDisc.
 
 Removal stops and disables `skydisc_loader` on Batocera, unmounts leftover
 `/media/skydisc-sr*` optical mounts, runs the SkyDisc BIOS cleanup helper,
-removes the SkyDisc system theme and old theme wrapper, removes unchanged SkyDisc
-logo copies from other themes, deletes `system/skydisc`, the service file,
-`es_systems_skydisc.cfg`, and the `.keep`, `*.skydisc` and temporary theme files
-in `roms/skydisc`. The `roms/skydisc` folder is removed only when it is empty,
-so your own files there stay. On Batocera it asks EmulationStation to reload
-game lists. A custom `theme.xml` and your own logo files are left alone.
+removes an old SkyDisc `theme.xml` and old Carbon theme wrapper, removes the
+SkyDisc-installed logo copies recorded at install (only if unchanged), saves
+the Batocera overlay if built-in theme files changed, deletes `system/skydisc`, the service
+file, `es_systems_skydisc.cfg`, and the `.keep`, `*.skydisc` and temporary
+theme files in `roms/skydisc`. The `roms/skydisc` folder is removed only when
+it is empty, so your own files there stay. On Batocera it asks EmulationStation
+to reload game lists. A custom `theme.xml` and your own logo files are left
+alone.
 
 You can also remove SkyDisc from the command line:
 
@@ -264,9 +266,10 @@ the SkyDisc repo archive under `SUNSET_GITHUB_CODELOAD`). The Xbox ISO tool uses
 `SUNSET_XISO_URL` and `SUNSET_XISO_SHA256`; `SUNSET_SKIP_XISO=1` skips it.
 RGSX uses `SUNSET_RGSX_URL` if set (else the official RGSX release URL). The
 SkyDisc logo step reads `SUNSET_THEMES_DIR` for the Batocera built-in themes
-folder. For tests, `SUNSET_BATOCERA_SERVICES`, `SUNSET_ES_URL` and
-`SUNSET_MEDIA_DIR` point at a fake service command, a fake EmulationStation
-and a fake media folder.
+folder. Sunset calls `batocera-save-overlay` only when userdata is `/userdata`,
+or when `SUNSET_SAVE_OVERLAY` points at a command (for tests). For tests,
+`SUNSET_BATOCERA_SERVICES`, `SUNSET_ES_URL` and `SUNSET_MEDIA_DIR` point at a
+fake service command, a fake EmulationStation and a fake media folder.
 
 ## Safety and logs
 
@@ -296,13 +299,30 @@ and a fake media folder.
   EmulationStation to reload game lists. Off Batocera that step is skipped.
 - SkyDisc removal runs the same checks in reverse: it stops and disables
   `skydisc_loader`, releases leftover optical mounts, runs the BIOS cleanup
-  helper, removes the SkyDisc theme and unchanged logo copies, deletes the
-  SkyDisc files and asks EmulationStation to reload. A failure to stop or
+  helper, removes old SkyDisc theme files and recorded unchanged logo copies,
+  deletes the SkyDisc files and asks EmulationStation to reload. A failure to stop or
   disable the service is logged as a warning; the file removal continues.
-- The SkyDisc system logo is made from Batocera's built-in Carbon theme
-  (`es-theme-carbon/theme.xml`) into `<userdata>/roms/skydisc/theme.xml`. If
-  that theme is not there, Sunset logs a warning and the install continues. A
-  `theme.xml` not made by SkyDisc is left alone.
+- SkyDisc is theme-agnostic. Sunset does not write
+  `<userdata>/roms/skydisc/theme.xml`; it removes an old SkyDisc-made file of
+  that name and the old Carbon wrapper under
+  `<userdata>/system/configs/emulationstation/themes/es-theme-carbon`.
+  EmulationStation then uses the selected theme for SkyDisc. Sunset copies the
+  SkyDisc logos (`skydisc.svg`, `skydisc-w.svg`, `skydisc.png`,
+  `skydisc-w.png`) into the logo folder of each installed theme under
+  `<userdata>/themes`, the Batocera theme folder
+  (`/usr/share/emulationstation/themes`) and
+  `<userdata>/system/configs/emulationstation/themes`. It finds a theme's logo
+  folder by the system logo files in it, so Carbon, Clean UI, Night Sky and
+  other themes keep their own layout and colors and show the SkyDisc logo in
+  SVG or PNG folders. Existing logo files and custom `skydisc` logos are left
+  alone. SkyDisc records the files it copies in
+  `<userdata>/system/skydisc-theme-copies.json`; removal deletes only recorded
+  copies that are still unchanged, so a theme's own logo or an edited file
+  stays. A custom `theme.xml` in `roms/skydisc` is left alone with a warning.
+  If a theme has no system-logo folder, EmulationStation shows the SkyDisc name
+  as text. For logo copies in the system theme folder, Sunset runs
+  `batocera-save-overlay` so the change survives reboot; a failure is logged
+  as a warning and the install or removal continues.
 - `extract-xiso` is downloaded from its pinned GitHub release and checked with
   SHA-256 before it goes into `system/skydisc/bin/`. If the download or check
   fails, Sunset logs a warning and the SkyDisc install still succeeds. Sunset
@@ -358,14 +378,20 @@ The tests cover:
   install, and bad archives (HTTP error, not a ZIP, unsafe path, link,
   missing `RGSX.sh`) rejected before any files are written
 - SkyDisc direct install: archive download without any `install.sh` request,
-  file copy and modes, old files replaced, BIOS cleanup helper, system theme
-  logo from a fake Carbon theme, custom theme left alone, service stop, enable
-  and start plus EmulationStation reload on a fake Batocera setup, service
-  failure, `extract-xiso` install with checksum, wrong checksum, missing or
-  bad XISO download, skip flag, no overlay folder, missing file, unsafe path;
-  removal of files, theme, logo copies and BIOS helper, custom theme and files
-  left alone, service stop and disable plus EmulationStation reload, optical
-  mount cleanup, service failure warning, unsupported and unknown add-ons
+  file copy and modes, old files replaced, BIOS cleanup helper, theme-agnostic
+  logo copies in fake Carbon, Clean UI and Night Sky theme folders (SVG and
+  PNG folders, logo folder discovery, regional and non-logo folders skipped),
+  old SkyDisc theme override and Carbon wrapper removed, existing and custom
+  logos kept, custom `theme.xml` kept with a warning, fake overlay save command
+  called and failure warning, service stop, enable and start plus
+  EmulationStation reload on a fake Batocera setup, service failure,
+  `extract-xiso` install with checksum, wrong checksum, missing or bad XISO
+  download, skip flag, no overlay folder, missing file, unsafe path; removal
+  of files, old theme override, wrapper, built-in and user theme logo copies
+  recorded by SkyDisc, edited and pre-existing logos left alone, overlay save
+  on removal, and BIOS helper, custom theme and files left alone, service
+  stop and disable plus EmulationStation reload, optical mount cleanup,
+  service failure warning, unsupported and unknown add-ons
 - repo add-ons: built-in categories, `owner/repo` parsing, adding repos to
   built-in and new categories, metadata fetch and fallback, installing a
   GitHub repo, `master` branch fallback, installer failure, missing
@@ -386,7 +412,7 @@ The tests cover:
 ## What was checked
 
 - `sh -n` and `bash -n` on the shell scripts, `py_compile` on the Python files.
-- The test suite above (67 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
+- The test suite above (68 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
   dummy video driver.
 - A fullscreen run under Xvfb (1280x720 screen, X11 video driver) with
   `xdotool` key and mouse input. The Sunset window opened at 1280x720+0+0 and
@@ -406,8 +432,15 @@ The tests cover:
   with the real `extract-xiso` release download and SHA-256 check, and Night
   Sky from `https://theskysanctum.com/batocera/night-sky/night-sky.zip`. On
   WSL the SkyDisc service registration was skipped, the logo step logged that
-  the built-in Carbon theme was missing, and the `chdman` check logged a
-  warning; the install still finished with all overlay files in place.
+  no theme logo folders were found, and the `chdman` check logged a warning;
+  the install still finished with all overlay files in place.
+- Theme-agnostic SkyDisc logo step on WSL: with the real Night Sky theme
+  folder and fake Carbon and Clean UI folder layouts, Sunset removed the old
+  theme override and Carbon wrapper, put the SVG and PNG logos into the right
+  theme logo folders, skipped regional and controller folders, and left Night
+  Sky's own `skydisc.svg` alone. A fake overlay save command ran on install
+  and removal. Removal deleted only the unchanged copies SkyDisc recorded;
+  Night Sky's own logo stayed.
 - The live one-line URL `https://theskysanctum.com/batocera-sunset/install.sh`
   on WSL: the served script matched the local file, and
   `curl -fsSL ... | sh -s -- --userdata DIR` downloaded the GitHub archive,
@@ -433,8 +466,11 @@ The tests cover:
 - A real Batocera 44 machine: the Ports menu entry and image, the
   EmulationStation reload call, fullscreen output on a TV, SkyDisc service
   registration and removal (`skydisc_loader` stop and disable, optical mount
-  cleanup) on Batocera, and the SkyDisc system logo with Batocera's real
-  Carbon theme (the logo step was tested with a fake Carbon theme).
+  cleanup) on Batocera, the SkyDisc logo in real Carbon, Clean UI and Night Sky
+  themes drawn by EmulationStation, and `batocera-save-overlay` on a real
+  Batocera boot partition (theme logo copies were tested with fake Carbon,
+  Clean UI and Night Sky folder layouts and with the real Night Sky theme
+  folder on WSL).
 - Scaling to 1080p/4K on a real display or a window manager. Xvfb has no
   window manager, so the fullscreen test used a 1280x720 screen.
 - A physical gamepad.

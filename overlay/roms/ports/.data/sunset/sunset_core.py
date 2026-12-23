@@ -68,9 +68,18 @@ RGSX_GAMELIST_FIELDS = {
     "genre": "Various / Utilities",
 }
 BATOCERA_SERVICES = "/usr/bin/batocera-services"
+BATOCERA_SAVE_OVERLAY = "/usr/bin/batocera-save-overlay"
 SKYDISC_MEDIA_DIR = "/media"
 THEMES_DIR = "/usr/share/emulationstation/themes"
 BUILTIN_THEME = "es-theme-carbon"
+THEME_LOGO_FILES = ("skydisc.svg", "skydisc-w.svg", "skydisc.png", "skydisc-w.png")
+THEME_LOGO_PROBES = (
+    "ports", "snes", "nes", "megadrive", "psx", "gba", "n64", "c64",
+    "atari2600", "dreamcast", "amiga500", "gb", "gbc", "mame", "pcengine",
+    "saturn", "segacd", "tic80", "wii", "3do", "gamegear", "mastersystem",
+)
+THEME_LOGO_EXTS = (".svg", ".png")
+SKYDISC_THEME_COPIES = "system/skydisc-theme-copies.json"
 
 Progress = Callable[[str, int, "int | None"], None]
 
@@ -544,86 +553,312 @@ def _cleanup_bios_leftovers(userdata: Path) -> None:
         pass
 
 
-def _install_theme_logo(userdata: Path) -> None:
-    """Make the SkyDisc system theme.xml from Batocera's built-in Carbon theme."""
-    src_dir = userdata / "system/skydisc/theme"
-    svg = src_dir / "skydisc.svg"
-    if not svg.is_file():
-        log_message(
-            userdata,
-            "SkyDisc: warning: the SkyDisc logo is missing from the archive; "
-            "the system theme was left unchanged.",
-        )
-        return
-    builtin = Path(os.environ.get("SUNSET_THEMES_DIR") or THEMES_DIR) / BUILTIN_THEME
-    roms = userdata / "roms/skydisc"
-    target = roms / "theme.xml"
-    old_wrapper = userdata / "system/configs/emulationstation/themes" / BUILTIN_THEME
-    if (old_wrapper / ".skydisc-theme").is_file():
-        shutil.rmtree(old_wrapper, ignore_errors=True)
-    if not (builtin / "theme.xml").is_file():
-        log_message(
-            userdata,
-            f"SkyDisc: warning: {builtin}/theme.xml was not found; "
-            "no SkyDisc system theme was installed.",
-        )
-        return
-    if target.is_symlink() or (target.exists() and not target.is_file()):
-        log_message(
-            userdata,
-            f"SkyDisc: warning: {target} exists and was not made by SkyDisc; left unchanged.",
-        )
-        return
-    if target.is_file():
+def _theme_logo_sources(src_dir: Path) -> dict[str, bytes]:
+    """SkyDisc logo files from the installed overlay, keyed by file name."""
+    sources = {}
+    for name in THEME_LOGO_FILES:
+        path = src_dir / name
+        if not path.is_file() or path.is_symlink():
+            continue
         try:
-            made_by_skydisc = "skydisc-system-theme" in target.read_text(
-                encoding="utf-8", errors="replace"
-            )
+            sources[name] = path.read_bytes()
         except OSError:
-            made_by_skydisc = False
-        if not made_by_skydisc:
-            log_message(
-                userdata,
-                f"SkyDisc: warning: {target} exists and was not made by SkyDisc; left unchanged.",
-            )
-            return
-    temp = roms / ".theme.xml.skydisc-tmp"
+            continue
+    return sources
+
+
+def _load_theme_copies(userdata: Path) -> dict[str, dict[str, object]]:
+    """Logo files written by SkyDisc, keyed by path with their SHA-256."""
+    path = userdata / SKYDISC_THEME_COPIES
+    copies: dict[str, dict[str, object]] = {}
     try:
-        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
-        tree = ET.parse(builtin / "theme.xml", parser=parser)
-        root = tree.getroot()
-        if root.tag != "theme":
-            raise ValueError("root tag is not theme")
-        builtin_text = str(builtin).rstrip("/")
-        for element in root.iter():
-            if not isinstance(element.tag, str):
-                continue
-            text = (element.text or "").strip()
-            if text.startswith("./"):
-                element.text = builtin_text + text[1:]
-        root.insert(
-            0,
-            ET.Comment(" skydisc-system-theme: made by SkyDisc; removed on uninstall. "),
-        )
-        view = ET.SubElement(root, "view", {"name": "system"})
-        image = ET.SubElement(view, "image", {"name": "logo"})
-        path = ET.SubElement(image, "path")
-        path.text = str(svg)
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return copies
+    entries = data.get("copies") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return copies
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        target = entry.get("path")
+        digest = entry.get("sha256")
+        is_system = entry.get("system")
+        if (
+            isinstance(target, str)
+            and isinstance(digest, str)
+            and len(digest) == 64
+            and isinstance(is_system, bool)
+        ):
+            copies[target] = {"sha256": digest, "system": is_system}
+    return copies
+
+
+def _prune_theme_copies(copies: dict[str, dict[str, object]]) -> None:
+    """Forget recorded logo files that are gone or changed by the user."""
+    for target in list(copies):
+        path = Path(target)
         try:
-            ET.indent(tree, space="  ")
-        except AttributeError:
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or hashlib.sha256(path.read_bytes()).hexdigest()
+                != copies[target]["sha256"]
+            ):
+                del copies[target]
+        except OSError:
+            del copies[target]
+
+
+def _write_theme_copies(
+    userdata: Path, copies: dict[str, dict[str, object]]
+) -> None:
+    path = userdata / SKYDISC_THEME_COPIES
+    if not copies:
+        try:
+            path.unlink()
+        except FileNotFoundError:
             pass
-        roms.mkdir(parents=True, exist_ok=True)
-        tree.write(temp, encoding="utf-8", xml_declaration=True)
+        except OSError as exc:
+            log_message(userdata, f"SkyDisc: warning: cannot remove {path}: {exc}")
+        return
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "copies": [
+                {"path": target, **copies[target]} for target in sorted(copies)
+            ]
+        }
+        temp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.chmod(temp, 0o644)
-        os.replace(temp, target)
-        log_message(userdata, f"SkyDisc: system theme installed ({target}).")
-    except (OSError, ET.ParseError, ValueError) as exc:
+        os.replace(temp, path)
+    except OSError as exc:
         try:
             temp.unlink()
         except OSError:
             pass
-        log_message(userdata, f"SkyDisc: warning: cannot write {target}: {exc}")
+        log_message(userdata, f"SkyDisc: warning: cannot write {path}: {exc}")
+
+
+def _iter_themes(userdata: Path) -> list[tuple[Path, bool]]:
+    """Theme folders userdata and EmulationStation use: (folder, is_system)."""
+    system_root = Path(os.environ.get("SUNSET_THEMES_DIR") or THEMES_DIR)
+    roots = (
+        (userdata / "themes", False),
+        (system_root, True),
+        (userdata / "system/configs/emulationstation/themes", False),
+    )
+    found = []
+    seen = set()
+    for root, is_system in roots:
+        if root.is_symlink() or not root.is_dir():
+            continue
+        try:
+            children = sorted(root.iterdir())
+        except OSError:
+            continue
+        for theme_dir in children:
+            if (
+                theme_dir.name.startswith(".")
+                or theme_dir.is_symlink()
+                or not theme_dir.is_dir()
+            ):
+                continue
+            key = os.path.normcase(os.path.abspath(str(theme_dir)))
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append((theme_dir, is_system))
+    return found
+
+
+def _theme_logo_dirs(theme_dir: Path) -> list[tuple[Path, set[str]]]:
+    """Find the folders in a theme that hold its per-system logos."""
+    candidates = []
+    for base, dirs, files in os.walk(theme_dir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        base_path = Path(base)
+        if base_path.is_symlink():
+            dirs[:] = []
+            continue
+        hits = set()
+        exts = set()
+        for name in files:
+            path = Path(name)
+            ext = path.suffix.lower()
+            if ext in THEME_LOGO_EXTS and path.stem.casefold() in THEME_LOGO_PROBES:
+                hits.add(path.stem.casefold())
+                exts.add(ext)
+        if len(hits) < 4:
+            continue
+        rel = base_path.relative_to(theme_dir)
+        named_logo = any(
+            "logo" in part.casefold() or "loghi" in part.casefold()
+            for part in rel.parts
+        )
+        candidates.append(
+            (named_logo, len(hits), len(rel.parts), base_path, exts)
+        )
+    if not candidates:
+        return []
+    named = [item for item in candidates if item[0]]
+    if not named:
+        best = max(candidates, key=lambda item: (item[1], -item[2]))
+        return [(best[3], best[4])]
+    named.sort(key=lambda item: (item[2], str(item[3])))
+    kept = []
+    for item in named:
+        if any(parent in item[3].parents for _, _, _, parent, _ in kept):
+            continue
+        kept.append(item)
+    return [(item[3], item[4]) for item in kept]
+
+
+def _remove_theme_override(userdata: Path) -> bool:
+    """Remove a <userdata>/roms/skydisc/theme.xml made by an old SkyDisc."""
+    target = userdata / "roms/skydisc/theme.xml"
+    if not target.is_file() or target.is_symlink():
+        return False
+    try:
+        made_by_skydisc = "skydisc-system-theme" in target.read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        made_by_skydisc = False
+    if not made_by_skydisc:
+        return False
+    _remove_file(target)
+    return True
+
+
+def _remove_old_theme_wrapper(userdata: Path) -> bool:
+    """Remove the old Carbon wrapper theme made by an old SkyDisc."""
+    wrapper = userdata / "system/configs/emulationstation/themes" / BUILTIN_THEME
+    if not (wrapper / ".skydisc-theme").is_file():
+        return False
+    _remove_tree(wrapper)
+    return True
+
+
+def _save_overlay_cmd(userdata: Path) -> str | None:
+    override = os.environ.get("SUNSET_SAVE_OVERLAY", "").strip()
+    if override:
+        if os.path.isfile(override) and os.access(override, os.X_OK):
+            return override
+        return None
+    if os.path.abspath(str(userdata)) != os.path.abspath(DEFAULT_USERDATA):
+        return None
+    found = shutil.which("batocera-save-overlay")
+    if found:
+        return found
+    if os.path.isfile(BATOCERA_SAVE_OVERLAY) and os.access(BATOCERA_SAVE_OVERLAY, os.X_OK):
+        return BATOCERA_SAVE_OVERLAY
+    return None
+
+
+def _save_overlay(userdata: Path) -> None:
+    """Persist logo copies made in built-in themes under /usr/share."""
+    cmd = _save_overlay_cmd(userdata)
+    if not cmd:
+        return
+    try:
+        result = subprocess.run(
+            [cmd],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", timeout=300.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log_message(
+            userdata,
+            f"SkyDisc: warning: cannot save the Batocera overlay for theme logos: {exc}",
+        )
+        return
+    output = (result.stdout or "").strip()
+    if output:
+        log_message(userdata, "SkyDisc overlay save output: " + output.replace("\n", " | "))
+    if result.returncode != 0:
+        log_message(
+            userdata,
+            "SkyDisc: warning: batocera-save-overlay failed (exit code "
+            f"{result.returncode}): {_last_error_line(output)}; built-in theme "
+            "logo copies may be lost after a reboot. Run batocera-save-overlay "
+            "from SSH to keep them.",
+        )
+        return
+    log_message(
+        userdata,
+        "SkyDisc: saved the Batocera overlay for built-in theme logo copies.",
+    )
+
+
+def _install_theme_logos(userdata: Path) -> None:
+    """Put SkyDisc logos into installed themes, so any selected theme works."""
+    src_dir = userdata / "system/skydisc/theme"
+    if not (src_dir / "skydisc.svg").is_file():
+        log_message(
+            userdata,
+            "SkyDisc: warning: the SkyDisc logo is missing from the archive; "
+            "themes were left unchanged.",
+        )
+        return
+    override = userdata / "roms/skydisc/theme.xml"
+    override_exists = override.exists() or override.is_symlink()
+    if _remove_theme_override(userdata):
+        log_message(
+            userdata,
+            "SkyDisc: old system theme override removed; the selected theme is used.",
+        )
+    elif override_exists:
+        log_message(
+            userdata,
+            f"SkyDisc: warning: {override} exists and was not made by SkyDisc; "
+            "left unchanged. It overrides the selected theme for SkyDisc.",
+        )
+    if _remove_old_theme_wrapper(userdata):
+        log_message(userdata, "SkyDisc: old theme wrapper removed.")
+    sources = _theme_logo_sources(src_dir)
+    copies = _load_theme_copies(userdata)
+    _prune_theme_copies(copies)
+    installed = 0
+    found_any = False
+    system_changed = False
+    for theme_dir, is_system in _iter_themes(userdata):
+        for logo_dir, exts in _theme_logo_dirs(theme_dir):
+            found_any = True
+            for name, data in sorted(sources.items()):
+                if Path(name).suffix.lower() not in exts:
+                    continue
+                target = logo_dir / name
+                if target.exists() or target.is_symlink():
+                    continue
+                try:
+                    target.write_bytes(data)
+                    os.chmod(target, 0o644)
+                except OSError as exc:
+                    log_message(userdata, f"SkyDisc: warning: cannot write {target}: {exc}")
+                    continue
+                copies[str(target)] = {
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "system": is_system,
+                }
+                installed += 1
+                if is_system:
+                    system_changed = True
+    _write_theme_copies(userdata, copies)
+    if not found_any:
+        log_message(
+            userdata,
+            "SkyDisc: warning: no theme logo folders were found; SkyDisc uses "
+            "the selected theme with a text logo.",
+        )
+    elif installed:
+        log_message(
+            userdata,
+            f"SkyDisc: installed {installed} logo copies in the installed themes.",
+        )
+    if system_changed:
+        _save_overlay(userdata)
 
 
 def _install_extract_xiso(userdata: Path, progress: Progress | None = None) -> None:
@@ -800,7 +1035,7 @@ def install_skydisc(
             _call_services(services, "stop", False, userdata)
         _cleanup_bios_leftovers(userdata)
         _copy_skydisc_overlay(overlay, userdata)
-        _install_theme_logo(userdata)
+        _install_theme_logos(userdata)
         if not is_installed("skydisc", userdata):
             raise InstallError("The SkyDisc files were not found after the install.")
         if services:
@@ -842,57 +1077,40 @@ def _remove_tree(path: Path) -> None:
 
 
 def _remove_theme_logo(userdata: Path) -> None:
-    """Undo the SkyDisc system theme and remove unchanged logo copies."""
-    src_dir = userdata / "system/skydisc/theme"
-    target = userdata / "roms/skydisc/theme.xml"
-    if target.is_file() and not target.is_symlink():
-        try:
-            made_by_skydisc = "skydisc-system-theme" in target.read_text(
-                encoding="utf-8", errors="replace"
-            )
-        except OSError as exc:
-            raise InstallError(f"Cannot read {target}: {exc}") from exc
-        if made_by_skydisc:
-            _remove_file(target)
-            log_message(userdata, "SkyDisc: system theme removed.")
-    wrapper = userdata / "system/configs/emulationstation/themes" / BUILTIN_THEME
-    if (wrapper / ".skydisc-theme").is_file():
-        _remove_tree(wrapper)
+    """Remove the old theme override, wrapper and unchanged SkyDisc logo copies."""
+    if _remove_theme_override(userdata):
+        log_message(userdata, "SkyDisc: system theme removed.")
+    if _remove_old_theme_wrapper(userdata):
         log_message(userdata, "SkyDisc: old theme wrapper removed.")
+    copies = _load_theme_copies(userdata)
     removed = 0
-    themes_root = userdata / "themes"
-    try:
-        theme_dirs = sorted(themes_root.iterdir()) if themes_root.is_dir() else []
-    except OSError:
-        theme_dirs = []
-    for theme_dir in theme_dirs:
-        if not theme_dir.is_dir():
+    system_changed = False
+    for target, record in sorted(copies.items()):
+        dest = Path(target)
+        try:
+            if (
+                dest.is_file()
+                and not dest.is_symlink()
+                and hashlib.sha256(dest.read_bytes()).hexdigest() == record["sha256"]
+            ):
+                dest.unlink()
+                removed += 1
+                if record["system"]:
+                    system_changed = True
+        except OSError:
             continue
-        for logos in (
-            theme_dir / "art/logos",
-            theme_dir / "logos",
-            theme_dir / "images/logos",
-        ):
-            if not logos.is_dir() or logos.is_symlink():
-                continue
-            for name in ("skydisc.svg", "skydisc-w.svg"):
-                dest = logos / name
-                src = src_dir / name
-                try:
-                    if (
-                        dest.is_file()
-                        and not dest.is_symlink()
-                        and src.is_file()
-                        and dest.read_bytes() == src.read_bytes()
-                    ):
-                        dest.unlink()
-                        removed += 1
-                except OSError:
-                    continue
+    manifest = userdata / SKYDISC_THEME_COPIES
+    try:
+        if manifest.exists() or manifest.is_symlink():
+            manifest.unlink()
+    except OSError as exc:
+        log_message(userdata, f"SkyDisc: warning: cannot remove {manifest}: {exc}")
     if removed:
         log_message(
             userdata, f"SkyDisc: removed {removed} unchanged theme logo copies."
         )
+    if system_changed:
+        _save_overlay(userdata)
 
 
 def _release_optical_mounts(userdata: Path) -> None:
