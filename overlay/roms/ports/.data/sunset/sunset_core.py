@@ -129,9 +129,9 @@ BUILTIN_ADDONS: tuple[Addon, ...] = (
         name="Night Sky",
         tag="EmulationStation theme",
         description=(
-            "A dark theme for Batocera 44: a game wheel on a pixel gradient, "
-            "a clean game list, themed menus, 260 platform logos and 13 automatic "
-            "collection logos."
+            "A dark theme for Batocera 44: a flat Carbon-style system row on a "
+            "pixel gradient, a clean game list, themed menus, 261 platform logos "
+            "and 13 automatic collection logos."
         ),
         category="Themes",
         kind="nightsky",
