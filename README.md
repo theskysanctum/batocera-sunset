@@ -126,8 +126,8 @@ curl -fsSL https://theskysanctum.com/batocera-sunset/install.sh | sh
 curl -fsSL https://theskysanctum.com/batocera-sunset/install.sh | sh -s -- uninstall
 ```
 
-This serves the `install.sh` of the `theskysanctum/batocera-sunset` repository
-through GitHub Pages (branch `main`, root folder). The same file is also at
+This URL serves the `install.sh` of the `theskysanctum/batocera-sunset` repository
+through GitHub Pages (branch `main`, root folder). The repository is public. The same file is also at
 `https://raw.githubusercontent.com/theskysanctum/batocera-sunset/main/install.sh`.
 When the script is piped, it downloads the overlay archive
 (`https://codeload.github.com/theskysanctum/batocera-sunset/tar.gz/refs/heads/main`),
@@ -357,7 +357,7 @@ The tests cover:
 ## What was checked
 
 - `sh -n` and `bash -n` on the shell scripts, `py_compile` on the Python files.
-- The test suite above (52 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
+- The test suite above (61 tests) on WSL Ubuntu 24.04 with pygame 2.5.2,
   dummy video driver.
 - A fullscreen run under Xvfb (1280x720 screen, X11 video driver) with
   `xdotool` key and mouse input. The Sunset window opened at 1280x720+0+0 and
@@ -368,9 +368,10 @@ The tests cover:
   (exit code 0). Logs showed both built-in installs and the repo install.
   SkyDisc was installed from its archive (no installer script); the log
   showed `SkyDisc: extract-xiso installed.` from the local test ZIP.
-- Headless screenshot review of the main list, busy and result dialogs, the
-  scrolled category list and the Ports list image; Xvfb screenshots of the
-  same views.
+- Headless screenshot review of the main list, the installed SkyDisc card
+  with its Remove button, the remove confirmation dialog, the installed Night
+  Sky card, busy and result dialogs, the scrolled category list and the Ports
+  list image; Xvfb screenshots of the same views (before the Remove button).
 - Live installs into test userdata folders on WSL: SkyDisc from
   `https://codeload.github.com/theskysanctum/batocera-skydisc/tar.gz/refs/heads/main`
   with the real `extract-xiso` release download and SHA-256 check, and Night
@@ -378,19 +379,26 @@ The tests cover:
   WSL the SkyDisc service registration was skipped, the logo step logged that
   the built-in Carbon theme was missing, and the `chdman` check logged a
   warning; the install still finished with all overlay files in place.
+- The live one-line URL `https://theskysanctum.com/batocera-sunset/install.sh`
+  on WSL: the served script matched the local file, and
+  `curl -fsSL ... | sh -s -- --userdata DIR` downloaded the GitHub archive,
+  installed the port, launcher, image, app files and gamelist entry. Piped
+  uninstall removed them again.
+- Live SkyDisc install from its GitHub archive with the real `extract-xiso`
+  into that test userdata, then `sunset_ui.py --remove-addon skydisc` from the
+  installed Sunset copy: output `Removed SkyDisc.`, and the SkyDisc files,
+  service file, system config and `roms/skydisc` folder were gone. Off
+  Batocera the service step was skipped.
 - The piped installer (`sh -s -- --userdata DIR`) against a local archive
   server, including piped uninstall, download error and bad archive.
 
 ## Not checked
 
 - A real Batocera 44 machine: the Ports menu entry and image, the
-  EmulationStation reload call, fullscreen output on a TV, the SkyDisc
-  `skydisc_loader` service registration on Batocera, and the SkyDisc system
-  logo with Batocera's real Carbon theme (the logo step was tested with a
-  fake Carbon theme).
-- The live one-line URL `https://theskysanctum.com/batocera-sunset/install.sh`:
-  it needs the `batocera-sunset` GitHub repo with Pages turned on. Piped mode
-  was tested with a local archive URL.
+  EmulationStation reload call, fullscreen output on a TV, SkyDisc service
+  registration and removal (`skydisc_loader` stop and disable, optical mount
+  cleanup) on Batocera, and the SkyDisc system logo with Batocera's real
+  Carbon theme (the logo step was tested with a fake Carbon theme).
 - Scaling to 1080p/4K on a real display or a window manager. Xvfb has no
   window manager, so the fullscreen test used a 1280x720 screen.
 - A physical gamepad.
