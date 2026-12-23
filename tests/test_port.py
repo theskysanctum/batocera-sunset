@@ -520,6 +520,92 @@ class CoreTests(ServerCase):
         self.assertIn("saved the Batocera overlay", log)
         self.assertIn("Success.", log)
 
+    def test_skydisc_keeps_theme_view_type_and_layout(self):
+        root = Path(self.tmp.name)
+        system_themes = root / "system-themes"
+        carbon = system_themes / "es-theme-carbon"
+        night = self.userdata / "themes/Night Sky"
+        clean = self.userdata / "themes/Clean UI"
+        for folder, names in (
+            (carbon / "art/logos", ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg")),
+            (
+                night / "art/logos",
+                ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg", "auto-allgames.svg"),
+            ),
+            (clean / "tema/loghi/cleanui", ("ports.svg", "snes.svg", "nes.svg", "megadrive.svg")),
+            (clean / "tema/loghi/classic", ("ports.png", "snes.png", "nes.png", "megadrive.png")),
+        ):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (folder / name).write_text("probe\n")
+        layout_files = {
+            carbon / "theme.xml": b'<theme defaultView="basic"><view name="system">carbon</view></theme>\n',
+            carbon / "views/system.xml": b'<theme><view name="system"><text>carbon</text></view></theme>\n',
+            carbon / "views/basic.xml": b'<theme><view name="basic"><text>carbon</text></view></theme>\n',
+            night / "theme.xml": b'<theme defaultView="basic"><view name="system">night</view></theme>\n',
+            night / "views/system.xml": b'<theme><view name="system"><text>night</text></view></theme>\n',
+            night / "views/basic.xml": b'<theme><view name="basic"><text>night</text></view></theme>\n',
+            clean / "theme.xml": b'<theme defaultView="detailed">clean</theme>\n',
+        }
+        for path, data in layout_files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        es_config = self.userdata / "system/configs/emulationstation"
+        es_config.mkdir(parents=True, exist_ok=True)
+        settings = es_config / "es_settings.cfg"
+        settings_data = (
+            b'<config><string name="ThemeSet" value="Night Sky" />'
+            b'<string name="defaultView" value="basic" /></config>\n'
+        )
+        settings.write_bytes(settings_data)
+        es_systems = es_config / "es_systems.cfg"
+        es_systems_data = b"<systemList><system><name>skydisc</name></system></systemList>\n"
+        es_systems.write_bytes(es_systems_data)
+        theme_roots = (carbon, night, clean)
+
+        def theme_files():
+            return sorted(
+                p.relative_to(root).as_posix()
+                for base in theme_roots
+                for p in base.rglob("*")
+                if p.is_file()
+            )
+
+        before = theme_files()
+        os.environ["SUNSET_THEMES_DIR"] = str(system_themes)
+        try:
+            core.run_install("skydisc", self.userdata, self.base_url)
+            added = sorted(set(theme_files()) - set(before))
+            self.assertEqual(
+                added,
+                sorted(
+                    [
+                        "system-themes/es-theme-carbon/art/logos/skydisc-w.svg",
+                        "system-themes/es-theme-carbon/art/logos/skydisc.svg",
+                        "userdata/themes/Clean UI/tema/loghi/classic/skydisc-w.png",
+                        "userdata/themes/Clean UI/tema/loghi/classic/skydisc.png",
+                        "userdata/themes/Clean UI/tema/loghi/cleanui/skydisc-w.svg",
+                        "userdata/themes/Clean UI/tema/loghi/cleanui/skydisc.svg",
+                        "userdata/themes/Night Sky/art/logos/skydisc-w.svg",
+                        "userdata/themes/Night Sky/art/logos/skydisc.svg",
+                    ]
+                ),
+            )
+            self.assertEqual(set(before) - set(theme_files()), set())
+            for path, data in layout_files.items():
+                self.assertEqual(path.read_bytes(), data, path)
+            self.assertEqual(settings.read_bytes(), settings_data)
+            self.assertEqual(es_systems.read_bytes(), es_systems_data)
+            self.assertFalse((self.userdata / "roms/skydisc/theme.xml").exists())
+            core.remove_addon("SkyDisc", self.userdata)
+            self.assertEqual(theme_files(), before)
+            for path, data in layout_files.items():
+                self.assertEqual(path.read_bytes(), data, path)
+            self.assertEqual(settings.read_bytes(), settings_data)
+            self.assertEqual(es_systems.read_bytes(), es_systems_data)
+        finally:
+            os.environ.pop("SUNSET_THEMES_DIR", None)
+
     def test_skydisc_overlay_save_failure_is_a_warning(self):
         root = Path(self.tmp.name)
         logos = root / "system-themes/es-theme-carbon/art/logos"

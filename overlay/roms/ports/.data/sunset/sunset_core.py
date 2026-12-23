@@ -130,7 +130,8 @@ BUILTIN_ADDONS: tuple[Addon, ...] = (
         tag="EmulationStation theme",
         description=(
             "A dark theme for Batocera 44: a game wheel on a pixel gradient, "
-            "a clean game list, themed menus and 261 platform logos."
+            "a clean game list, themed menus, 260 platform logos and 13 automatic "
+            "collection logos."
         ),
         category="Themes",
         kind="nightsky",
