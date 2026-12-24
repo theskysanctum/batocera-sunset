@@ -10,7 +10,7 @@
 # Local use (from a copy of this folder):
 #   sh install.sh [install|uninstall] [--userdata DIR]
 #
-# One-line use (BUA and RGSX style; the script downloads the overlay from GitHub):
+# One-line use (like BUA; the script downloads the overlay from GitHub):
 #   curl -fsSL https://theskysanctum.com/batocera-sunset/install.sh | sh
 #   curl -fsSL https://theskysanctum.com/batocera-sunset/install.sh | sh -s -- uninstall
 #
@@ -434,23 +434,6 @@ remove_addons() {
         fi
     fi
     rm -rf "$USERDATA/themes/.night-sky-staging" "$USERDATA/themes/.night-sky-old"
-
-    rgsx_found=0
-    if [ -e "$PORTS/RGSX" ] || [ -L "$PORTS/RGSX" ] || \
-       [ -e "$PORTS/images/RGSX.png" ] || [ -L "$PORTS/images/RGSX.png" ] || \
-       [ -e "$PORTS/videos/RGSX.mp4" ] || [ -L "$PORTS/videos/RGSX.mp4" ]; then
-        rgsx_found=1
-    fi
-    if rm -rf "$PORTS/RGSX" && \
-       rm -f "$PORTS/images/RGSX.png" "$PORTS/videos/RGSX.mp4"; then
-        remove_gamelist_entries "./RGSX/RGSX.sh" "./RGSX.sh"
-        if [ "$rgsx_found" = 1 ]; then
-            echo "Removed RGSX."
-        fi
-    else
-        echo "WARNING: RGSX could not be removed completely."
-    fi
-    rm -rf "$PORTS/.rgsx-staging" "$PORTS/.rgsx-old"
 
     gdl_found=0
     if [ -e "$PORTS/GDL" ] || [ -L "$PORTS/GDL" ] || \

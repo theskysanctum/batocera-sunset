@@ -73,15 +73,12 @@ NIGHTSKY_PIXELS = (
     (GOLD, [(4, 6, 1, 1)]),
 )
 
-RGSX_PIXELS = (
-    ((20, 32, 70), [(2, 1, 12, 1), (1, 2, 14, 12), (2, 14, 12, 1)]),
-    ((31, 106, 179), [(3, 2, 10, 1), (2, 3, 12, 11), (3, 13, 10, 1)]),
-    ((75, 154, 203), [(11, 3, 2, 2), (12, 5, 1, 6)]),
-    (GOLD, [(4, 3, 6, 1), (4, 5, 6, 1)]),
-    (ORANGE, [(4, 8, 3, 2), (4, 11, 2, 2)]),
-    (GOLD, [(7, 8, 2, 2)]),
-    (CYAN, [(9, 8, 3, 2)]),
-    (PINK, [(6, 11, 4, 2)]),
+GDL_PIXELS = (
+    (GOLD, [(7, 3, 2, 1), (7, 4, 2, 1), (7, 5, 2, 1), (4, 6, 8, 1)]),
+    (ORANGE, [(5, 7, 6, 1)]),
+    (PINK, [(2, 8, 1, 1), (6, 8, 4, 1), (7, 9, 2, 1)]),
+    (CYAN, [(3, 3, 1, 1), (12, 4, 1, 1), (13, 8, 1, 1),
+            (3, 11, 2, 1), (11, 11, 2, 1), (3, 12, 10, 1)]),
 )
 
 # Warm pixel spark for the Sunset name and GitHub repo add-ons.
@@ -191,8 +188,8 @@ def draw_icon(surface, key, rect, scale=5):
         pixels = SKYDISC_PIXELS
     elif key == "nightsky":
         pixels = NIGHTSKY_PIXELS
-    elif key == "rgsx":
-        pixels = RGSX_PIXELS
+    elif key == "gdl":
+        pixels = GDL_PIXELS
     else:
         pixels = SPARK_PIXELS
     ox = rect.x + (rect.w - 16 * scale) // 2

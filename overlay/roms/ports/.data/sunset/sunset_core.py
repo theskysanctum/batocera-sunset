@@ -46,26 +46,27 @@ XISO_URL = (
     "build-202609111233/extract-xiso_Linux.zip"
 )
 XISO_SHA256 = "c4b9fbf86b57c74d07fb643522740ae82034d8280ccde24528752cd1cb0b798d"
-# RGSX is installed from its official release ZIP. Sunset unpacks only the
-# ports/ folder and merges it into the user's ports folder.
-RGSX_URL = (
-    "https://github.com/RetroGameSets/RGSX/releases/latest/download/"
-    "RGSX_full_latest.zip"
-)
-RGSX_GAMELIST_PATHS = ("./RGSX/RGSX.sh", "./RGSX.sh")
-RGSX_GAMELIST_FIELDS = {
-    "path": "./RGSX/RGSX.sh",
-    "name": "RGSX",
-    "desc": "Retro Games Sets X - Games Downloader",
-    "image": "./images/RGSX.png",
-    "video": "./videos/RGSX.mp4",
-    "marquee": "./images/RGSX.png",
-    "thumbnail": "./images/RGSX.png",
-    "fanart": "./images/RGSX.png",
+# GDL is installed straight from its GitHub archive. Its own install script is
+# not used. Sunset unpacks only ports/GDL and ports/images/GDL.png.
+GDL_REPO = "theskysanctum/GDL"
+GDL_BRANCH = "main"
+GDL_GAMELIST_PATHS = ("./GDL/GDL.sh", "./GDL.sh")
+GDL_GAMELIST_FIELDS = {
+    "path": "./GDL/GDL.sh",
+    "name": "GDL",
+    "desc": (
+        "GDL - Games Downloader for Batocera with a Night Sky interface. "
+        "Browse platforms, download games and manage your downloads."
+    ),
+    "image": "./images/GDL.png",
+    "marquee": "./images/GDL.png",
+    "thumbnail": "./images/GDL.png",
+    "fanart": "./images/GDL.png",
     "rating": "1",
-    "releasedate": "20250620T165718",
-    "developer": "RetroGameSets.fr",
-    "genre": "Various / Utilities",
+    "releasedate": "20261223T000000",
+    "developer": "The Sky Sanctum",
+    "genre": "Utilities",
+    "lang": "en",
 }
 BATOCERA_SERVICES = "/usr/bin/batocera-services"
 BATOCERA_SAVE_OVERLAY = "/usr/bin/batocera-save-overlay"
@@ -144,21 +145,22 @@ BUILTIN_ADDONS: tuple[Addon, ...] = (
         ),
     ),
     Addon(
-        key="rgsx",
-        name="RGSX",
-        tag="Game and BIOS downloader",
+        key="gdl",
+        name="GDL",
+        tag="Games downloader",
         description=(
-            "Download games and BIOS files for Batocera from the Ports menu. "
-            "Adds the RGSX port."
+            "Download games for Batocera from the Ports menu with a Night Sky "
+            "interface. Adds the GDL port."
         ),
         category="Game Downloads",
-        kind="rgsx",
-        target=RGSX_URL,
-        installed_paths=("roms/ports/RGSX/RGSX.sh",),
-        done_title="RGSX installed",
+        kind="gdl",
+        target=GDL_REPO,
+        branch=GDL_BRANCH,
+        installed_paths=("roms/ports/GDL/GDL.sh",),
+        done_title="GDL installed",
         done_message=(
             "Restart EmulationStation, or update the Ports game list if "
-            "RGSX does not show."
+            "GDL does not show."
         ),
     ),
 )
@@ -1289,9 +1291,14 @@ def install_nightsky(
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _rgsx_url() -> str:
-    override = os.environ.get("SUNSET_RGSX_URL", "").strip()
-    return override or RGSX_URL
+def _gdl_archive_url() -> str:
+    override = (
+        os.environ.get("SUNSET_GDL_ARCHIVE_URL", "").strip()
+        or os.environ.get("SUNSET_GDL_URL", "").strip()
+    )
+    if override:
+        return override
+    return f"{_codeload_base()}/{GDL_REPO}/tar.gz/refs/heads/{GDL_BRANCH}"
 
 
 def _drop_path(path: Path) -> None:
@@ -1301,86 +1308,62 @@ def _drop_path(path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _rgsx_port_files(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
-    """Check the RGSX release ZIP and return the ports/ files to unpack."""
-    files: list[zipfile.ZipInfo] = []
-    names = set()
-    for info in zf.infolist():
-        name = info.filename
-        if not name:
-            continue
-        if name.startswith("/") or "\\" in name or ".." in Path(name).parts:
-            raise InstallError(f"The RGSX ZIP file has an unsafe path: {name}")
-        mode = info.external_attr >> 16
-        file_type = stat.S_IFMT(mode)
-        if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
-            raise InstallError(
-                f"The RGSX ZIP file has an unsupported entry: {name}"
-            )
-        if not name.startswith("ports/") or info.is_dir():
-            continue
-        if name == "ports/gamelist.xml":
-            continue
-        files.append(info)
-        names.add(name)
-    if "ports/RGSX/RGSX.sh" not in names:
-        raise InstallError("The RGSX ZIP file has no ports/RGSX/RGSX.sh.")
-    return files
+def _gdl_file_mode(rel: Path, source_mode: int) -> int:
+    """Keep GDL scripts and bundled helpers executable; other files stay 644."""
+    if rel.suffix.lower() == ".sh":
+        return 0o755
+    if len(rel.parts) >= 3 and rel.parts[:2] == ("assets", "progs"):
+        return 0o755
+    if stat.S_IMODE(source_mode) & 0o111:
+        return 0o755
+    return 0o644
 
 
-def _unpack_rgsx(
-    zf: zipfile.ZipFile, files: list[zipfile.ZipInfo], staging: Path,
-    progress: Progress | None,
-) -> None:
+def _stage_gdl(root: Path, staging: Path, progress: Progress | None) -> None:
+    """Copy only ports/GDL and ports/images/GDL.png into the staging folder."""
+    source_app = root / "ports" / "GDL"
+    if not source_app.is_dir() or source_app.is_symlink():
+        raise InstallError("The GDL archive has no ports/GDL folder.")
+    if not (source_app / "GDL.sh").is_file():
+        raise InstallError("The GDL archive has no ports/GDL/GDL.sh.")
+    files: list[tuple[Path, Path]] = []
+    for path in sorted(source_app.rglob("*")):
+        if path.is_symlink():
+            raise InstallError(f"The GDL archive has an unsupported entry: {path.name}")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise InstallError(f"The GDL archive has an unsupported entry: {path.name}")
+        rel = path.relative_to(source_app)
+        if "__pycache__" in rel.parts or rel.suffix.lower() in (".pyc", ".pyo"):
+            continue
+        files.append((path, rel))
+    target_app = staging / "GDL"
+    target_app.mkdir(parents=True, exist_ok=True)
     total = len(files) or None
     if progress:
-        progress("Unpacking RGSX...", 0, total)
-    staging_root = staging.resolve()
-    for done, info in enumerate(files, 1):
-        dest = staging / info.filename
-        if staging_root not in dest.resolve().parents:
-            raise InstallError(f"The RGSX ZIP file has an unsafe path: {info.filename}")
+        progress("Unpacking GDL...", 0, total)
+    for done, (source, rel) in enumerate(files, 1):
+        dest = target_app / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info) as src, dest.open("wb") as out:
-            shutil.copyfileobj(src, out)
-        os.chmod(dest, 0o755 if info.filename.endswith(".sh") else 0o644)
+        shutil.copyfile(source, dest)
+        os.chmod(dest, _gdl_file_mode(rel, source.stat().st_mode))
         if progress:
-            progress("Unpacking RGSX...", done, total)
-    for folder in [staging, *(p for p in staging.rglob("*") if p.is_dir())]:
+            progress("Unpacking GDL...", done, total)
+    for folder in [target_app, *(p for p in target_app.rglob("*") if p.is_dir())]:
         os.chmod(folder, 0o755)
+    source_image = root / "ports" / "images" / "GDL.png"
+    if source_image.is_file() and not source_image.is_symlink():
+        dest_image = staging / "GDL.png"
+        shutil.copyfile(source_image, dest_image)
+        os.chmod(dest_image, 0o644)
 
 
-def _merge_rgsx_ports(staging_ports: Path, ports: Path) -> None:
-    """Merge the unpacked ports/ tree into ports; the RGSX folder is separate."""
-    for child in sorted(staging_ports.iterdir()):
-        if child.name == "RGSX":
-            continue
-        if child.is_dir():
-            for src in sorted(child.rglob("*")):
-                dest = ports / src.relative_to(staging_ports)
-                if src.is_dir():
-                    if dest.exists() and (dest.is_symlink() or not dest.is_dir()):
-                        raise InstallError(
-                            f"Cannot replace {dest} with a folder."
-                        )
-                    dest.mkdir(parents=True, exist_ok=True)
-                    continue
-                if dest.is_dir() and not dest.is_symlink():
-                    raise InstallError(f"Cannot replace folder {dest} with a file.")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(src, dest)
-        else:
-            dest = ports / child.name
-            if dest.is_dir() and not dest.is_symlink():
-                raise InstallError(f"Cannot replace folder {dest} with a file.")
-            os.replace(child, dest)
-
-
-def _update_rgsx_gamelist(userdata: Path) -> None:
-    """Add or update the RGSX entry in the Ports gamelist, keeping other entries."""
+def _update_gdl_gamelist(userdata: Path) -> None:
+    """Add or update the GDL entry in the Ports gamelist, keeping other entries."""
     path = userdata / "roms/ports/gamelist.xml"
     if path.exists() and not path.is_file():
-        log_message(userdata, f"RGSX: warning: {path} is not a file; it was left unchanged.")
+        log_message(userdata, f"GDL: warning: {path} is not a file; it was left unchanged.")
         return
     try:
         parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
@@ -1395,13 +1378,13 @@ def _update_rgsx_gamelist(userdata: Path) -> None:
     except (OSError, ET.ParseError, ValueError) as exc:
         log_message(
             userdata,
-            f"RGSX: warning: {path} is not valid XML ({exc}); it was left unchanged.",
+            f"GDL: warning: {path} is not valid XML ({exc}); it was left unchanged.",
         )
         return
     games = root.findall("game")
     mine = [
         game for game in games
-        if (game.findtext("path") or "").strip() in RGSX_GAMELIST_PATHS
+        if (game.findtext("path") or "").strip() in GDL_GAMELIST_PATHS
     ]
     if mine:
         game = mine[0]
@@ -1409,7 +1392,7 @@ def _update_rgsx_gamelist(userdata: Path) -> None:
             root.remove(other)
     else:
         game = ET.SubElement(root, "game")
-    for tag, value in RGSX_GAMELIST_FIELDS.items():
+    for tag, value in GDL_GAMELIST_FIELDS.items():
         find = game.find(tag)
         if find is None:
             find = ET.SubElement(game, tag)
@@ -1424,84 +1407,101 @@ def _update_rgsx_gamelist(userdata: Path) -> None:
         tree.write(tmp, encoding="UTF-8", xml_declaration=True)
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-        log_message(userdata, f"RGSX: gamelist entry updated ({path}).")
+        log_message(userdata, f"GDL: gamelist entry updated ({path}).")
     except OSError as exc:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
-        log_message(userdata, f"RGSX: warning: cannot write {path}: {exc}")
+        log_message(userdata, f"GDL: warning: cannot write {path}: {exc}")
 
 
-def install_rgsx(userdata: str | Path, progress: Progress | None = None) -> None:
-    """Download the RGSX release ZIP and merge its ports/ folder into userdata."""
+def install_gdl(userdata: str | Path, progress: Progress | None = None) -> None:
+    """Install or update GDL straight from its GitHub archive."""
     userdata = Path(userdata)
     ports = userdata / "roms" / "ports"
-    target = ports / "RGSX"
-    staging = ports / ".rgsx-staging"
-    backup = ports / ".rgsx-old"
-    work = Path(tempfile.mkdtemp(prefix="sunset-rgsx-"))
-    zip_path = work / "RGSX_full_latest.zip"
-    url = _rgsx_url()
+    images = ports / "images"
+    target = ports / "GDL"
+    image_target = images / "GDL.png"
+    staging = ports / ".gdl-staging"
+    backup = ports / ".gdl-old"
+    work = Path(tempfile.mkdtemp(prefix="sunset-gdl-"))
+    archive = work / "GDL.tar.gz"
+    url = _gdl_archive_url()
     try:
         try:
-            download_file(url, zip_path, progress, "Downloading RGSX...")
+            download_file(url, archive, progress, "Downloading GDL...")
         except InstallError as exc:
-            raise InstallError(f"Cannot download RGSX: {exc}") from exc
+            raise InstallError(f"Cannot download GDL: {exc}") from exc
+        if progress:
+            progress("Unpacking GDL...", 0, None)
+        extract_dir = work / "src"
+        extract_dir.mkdir()
+        root = _extract_tar(archive, extract_dir)
+        source_app = root / "ports" / "GDL"
+        if not source_app.is_dir() or not (source_app / "GDL.sh").is_file():
+            raise InstallError("The GDL archive has no ports/GDL/GDL.sh.")
         try:
-            zf = zipfile.ZipFile(zip_path)
-        except zipfile.BadZipFile as exc:
-            raise InstallError("The RGSX download is not a valid ZIP file.") from exc
-        with zf:
-            files = _rgsx_port_files(zf)
+            ports.mkdir(parents=True, exist_ok=True)
+            images.mkdir(parents=True, exist_ok=True)
+            _drop_path(staging)
+            _drop_path(backup)
+            staging.mkdir(parents=True)
+            _stage_gdl(root, staging, progress)
+            new_app = staging / "GDL"
+            new_image = staging / "GDL.png"
+            if not (new_app / "GDL.sh").is_file():
+                raise InstallError("The GDL archive did not unpack correctly.")
+            if progress:
+                progress("Installing GDL files...", 0, None)
+            had_target = target.exists() or target.is_symlink()
+            had_image = image_target.exists() or image_target.is_symlink()
+            backup.mkdir(parents=True, exist_ok=True)
+            backed_up_target = False
+            backed_up_image = False
+            installed_new_image = False
             try:
-                ports.mkdir(parents=True, exist_ok=True)
-                _drop_path(staging)
-                _drop_path(backup)
-                staging.mkdir(parents=True)
-                try:
-                    _unpack_rgsx(zf, files, staging, progress)
-                    staging_ports = staging / "ports"
-                    new_rgsx = staging_ports / "RGSX"
-                    if not (new_rgsx / "RGSX.sh").is_file():
-                        raise InstallError("The RGSX ZIP file did not unpack correctly.")
-                    if progress:
-                        progress("Installing RGSX files...", 0, None)
-                    had_old = target.exists() or target.is_symlink()
-                    if had_old:
-                        target.rename(backup)
+                if had_target:
+                    target.rename(backup / "GDL")
+                    backed_up_target = True
+                if new_image.is_file():
+                    if had_image:
+                        image_target.rename(backup / "GDL.png")
+                        backed_up_image = True
+                    new_image.rename(image_target)
+                    installed_new_image = True
+                new_app.rename(target)
+                if not (target / "GDL.sh").is_file():
+                    raise InstallError("The GDL files were not found after the install.")
+            except (OSError, InstallError) as exc:
+                rollback_ok = True
+                if target.exists() or target.is_symlink():
+                    _drop_path(target)
+                if backed_up_target and (backup / "GDL").exists():
                     try:
-                        _merge_rgsx_ports(staging_ports, ports)
-                        new_rgsx.rename(target)
-                        if not (target / "RGSX.sh").is_file():
-                            raise InstallError(
-                                "The RGSX files were not found after the install."
-                            )
-                    except (OSError, InstallError) as exc:
-                        if had_old and (backup.exists() or backup.is_symlink()):
-                            if target.exists() or target.is_symlink():
-                                _drop_path(target)
-                            try:
-                                backup.rename(target)
-                            except OSError:
-                                pass
-                        if isinstance(exc, InstallError):
-                            raise
-                        raise InstallError(
-                            f"Cannot write the RGSX files into {ports}: {exc}"
-                        ) from exc
+                        (backup / "GDL").rename(target)
+                    except OSError:
+                        rollback_ok = False
+                if installed_new_image:
+                    _drop_path(image_target)
+                if backed_up_image and (backup / "GDL.png").exists():
+                    try:
+                        (backup / "GDL.png").rename(image_target)
+                    except OSError:
+                        rollback_ok = False
+                if rollback_ok:
                     _drop_path(backup)
-                except zipfile.BadZipFile as exc:
-                    raise InstallError("The RGSX ZIP file is damaged.") from exc
-                except InstallError:
+                if isinstance(exc, InstallError):
                     raise
-                except OSError as exc:
-                    raise InstallError(
-                        f"Cannot write the RGSX files into {ports}: {exc}"
-                    ) from exc
-            finally:
-                _drop_path(staging)
-        _update_rgsx_gamelist(userdata)
+                raise InstallError(
+                    f"Cannot write the GDL files into {ports}: {exc}"
+                ) from exc
+            _drop_path(backup)
+            for folder in [target, *(p for p in target.rglob("*") if p.is_dir())]:
+                os.chmod(folder, 0o755)
+        finally:
+            _drop_path(staging)
+        _update_gdl_gamelist(userdata)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1628,8 +1628,8 @@ def run_install(
         install_skydisc(userdata, progress)
     elif addon.kind == "nightsky":
         install_nightsky(userdata, base_url, progress)
-    elif addon.kind == "rgsx":
-        install_rgsx(userdata, progress)
+    elif addon.kind == "gdl":
+        install_gdl(userdata, progress)
     elif addon.kind == "github":
         install_github(addon, userdata, progress)
     else:

@@ -22,7 +22,7 @@ Sunset uses the same parts as the Night Sky theme:
 - **Selection:** the gold to orange to pink gradient bar, with night text.
 - **Panels:** dark glass fill with alpha F2, a light line border and round
   corners. Dialog titles use DM Sans Bold in cyan, like the theme menus.
-- **Icons:** pixel icons for SkyDisc, Night Sky and RGSX, and a warm pixel
+- **Icons:** pixel icons for SkyDisc, Night Sky and GDL, and a warm pixel
   spark for the Sunset name and GitHub repo add-ons. The spark is the shape
   of the Night Sky wordmark spark.
 - **Help bar:** cyan key chips with light uppercase labels.
@@ -36,18 +36,19 @@ palette.
 | --- | --- | --- | --- |
 | **Discs & Drives** | **SkyDisc** | Disc loader and disc builder. Adds the SkyDisc system, a drive scanner, a disc builder and the Xbox ISO tool `extract-xiso`. | `https://github.com/theskysanctum/batocera-skydisc` (GitHub archive) |
 | **Themes** | **Night Sky** | A dark theme for Batocera 44: flat Carbon-style system row on a pixel gradient, clean game list, themed menus, 261 platform logos and 13 automatic collection logos. | `https://theskysanctum.com/batocera/night-sky/night-sky.zip` |
-| **Game Downloads** | **RGSX** | Retro Games Sets X: a ROM and BIOS downloader for Batocera. Adds the RGSX port to the Ports menu. | `https://github.com/RetroGameSets/RGSX/releases/latest/download/RGSX_full_latest.zip` |
+| **Game Downloads** | **GDL** | Games downloader for Batocera with a Night Sky interface. Adds the GDL port to the Ports menu. | `https://github.com/theskysanctum/GDL` (GitHub archive) |
 
 SkyDisc does not use an installer script. Sunset downloads the SkyDisc archive
 from GitHub, unpacks it and copies the overlay itself.
 
-RGSX is installed from its official release ZIP. Sunset unpacks only the
-`ports/` folder (the `windows/` folder in the ZIP is ignored), merges it into
-`<userdata>/roms/ports` and keeps your other ports and images. It sets `.sh`
-files executable, replaces the `RGSX` folder on update, and adds or updates an
-RGSX entry in `<userdata>/roms/ports/gamelist.xml` while keeping other entries
-and comments. If that gamelist is not valid XML, Sunset leaves it alone and
-logs a warning.
+GDL is installed straight from its GitHub archive. Sunset downloads the
+`tar.gz` archive for the `main` branch, checks it, and copies only `ports/GDL`
+and `ports/images/GDL.png` into `<userdata>/roms/ports`. It keeps your other
+ports, images and videos. It sets `.sh` files and the bundled helpers in
+`assets/progs/` executable, replaces the `GDL` folder and image on update, and
+adds or updates a GDL entry in `<userdata>/roms/ports/gamelist.xml` while
+keeping other entries and comments. If that gamelist is not valid XML, Sunset
+leaves it alone and logs a warning. A failed update keeps the old GDL files.
 
 Built-in categories show first in the order above. Other categories show after
 them, sorted by name. A category with no add-ons is not shown.
@@ -57,7 +58,7 @@ After an install, Sunset sets the badge:
 - **SkyDisc** is installed when `system/skydisc/bin/skydisc-scan` and
   `system/configs/emulationstation/es_systems_skydisc.cfg` exist.
 - **Night Sky** is installed when `themes/Night Sky/theme.xml` exists.
-- **RGSX** is installed when `roms/ports/RGSX/RGSX.sh` exists.
+- **GDL** is installed when `roms/ports/GDL/GDL.sh` exists.
 - A **GitHub repo** is installed when its install marker file exists at
   `system/sunset/installed/<owner>__<repo>.installed`.
 
@@ -236,8 +237,6 @@ removes installed add-ons:
   mounts, BIOS leftovers and theme copies, and removes the SkyDisc files. This
   is the same as **Remove SkyDisc** in the app.
 - Night Sky: removes `<userdata>/themes/Night Sky`.
-- RGSX: removes `<userdata>/roms/ports/RGSX`, `<userdata>/roms/ports/images/RGSX.png`,
-  `<userdata>/roms/ports/videos/RGSX.mp4` and its gamelist entry.
 - GDL: removes `<userdata>/roms/ports/GDL`, `<userdata>/roms/ports/images/GDL.png`,
   its gamelist entry and `<userdata>/saves/ports/gdl` (catalog, settings, logs and
   API key files). Downloaded games in `<userdata>/roms/<system>` stay.
@@ -323,7 +322,8 @@ The port launcher passes on any arguments it gets. For tests and mirrors,
 and archive base URLs. SkyDisc uses `SUNSET_SKYDISC_ARCHIVE_URL` if set (else
 the SkyDisc repo archive under `SUNSET_GITHUB_CODELOAD`). The Xbox ISO tool uses
 `SUNSET_XISO_URL` and `SUNSET_XISO_SHA256`; `SUNSET_SKIP_XISO=1` skips it.
-RGSX uses `SUNSET_RGSX_URL` if set (else the official RGSX release URL). The
+GDL uses `SUNSET_GDL_ARCHIVE_URL` (or `SUNSET_GDL_URL`) if set (else the GDL
+repo archive under `SUNSET_GITHUB_CODELOAD`). The
 SkyDisc logo step reads `SUNSET_THEMES_DIR` for the Batocera built-in themes
 folder. Sunset calls `batocera-save-overlay` only when userdata is `/userdata`,
 or when `SUNSET_SAVE_OVERLAY` points at a command (for tests). For tests,
@@ -338,17 +338,17 @@ fake service command, a fake EmulationStation and a fake media folder.
 - The Night Sky ZIP must contain `README.txt` and `Night Sky/theme.xml`, and
   only files under `Night Sky/`. Absolute paths, `..` paths and other files are
   rejected.
-- A GitHub archive (repo add-ons and the SkyDisc archive) is rejected if any
-  path is absolute or has `..`, or if it has anything other than regular files
-  and folders (links, devices and so on are rejected).
-- The RGSX ZIP is checked the same way: absolute paths, `..` paths and links
-  or other special entries are rejected before anything is written. Only files
-  under `ports/` are unpacked; `windows/`, other top-level files and any
-  `ports/gamelist.xml` in the ZIP are skipped. The ZIP must contain
-  `ports/RGSX/RGSX.sh`. Sunset unpacks into a staging folder and replaces the
-  `RGSX` folder only when the unpack works. A failed update keeps the old RGSX
-  files. Other ports, images and videos stay, and the RGSX gamelist entry uses
-  `./RGSX/RGSX.sh`, `./images/RGSX.png` and `./videos/RGSX.mp4`.
+- A GitHub archive (repo add-ons, the SkyDisc archive and the GDL archive) is
+  rejected if any path is absolute or has `..`, or if it has anything other
+  than regular files and folders (links, devices and so on are rejected)
+  before anything is written.
+- GDL is installed from its GitHub archive with no installer script. Sunset
+  checks the archive has `ports/GDL/GDL.sh`, copies only `ports/GDL/` and
+  `ports/images/GDL.png` (the rest of the repo is skipped), and unpacks into
+  `<userdata>/roms/ports/.gdl-staging`. It moves the old `GDL` folder and image
+  to `.gdl-old` and replaces them only when every file is in place. A failed
+  update keeps the old GDL files and image. Other ports, images and videos
+  stay, and the GDL gamelist entry uses `./GDL/GDL.sh` and `./images/GDL.png`.
 - SkyDisc is installed from its GitHub archive with no installer script.
   Sunset checks the archive has the expected overlay files, runs the old BIOS
   cleanup helper if one is there, replaces `<userdata>/system/skydisc`, copies
@@ -419,7 +419,7 @@ The UI fonts are under the SIL Open Font License (see `fonts/OFL-*.txt`).
 
 Tests run on Linux (WSL is fine) with Python 3 and pygame, using a dummy SDL
 video driver. They start a local HTTP server with a fake SkyDisc archive and
-`extract-xiso` ZIP, a small theme ZIP, an RGSX release ZIP, a Sunset archive
+`extract-xiso` ZIP, a small theme ZIP, a fake GDL archive, a Sunset archive
 for the piped installer, and a fake GitHub API and archive server, so they do
 not need the internet.
 
@@ -432,14 +432,15 @@ The tests cover:
 - core: all built-in installs, progress callbacks, updates, bad HTTP status,
   unreachable server, bad ZIP files, ZIP-slip paths, failed update keeps the
   old theme, unknown add-on, SkyDisc removal
-- RGSX install: download of the official release URL, unpack of only
-  `ports/` (not `windows/`), file and folder modes, merge into
-  `<userdata>/roms/ports` with other ports, images and videos kept, gamelist
-  entry added or updated with comments and other entries kept, ZIP gamelist
-  skipped, new gamelist created, invalid gamelist left alone, update replaces
-  the `RGSX` folder without duplicate entries, failed update keeps the old
-  install, and bad archives (HTTP error, not a ZIP, unsafe path, link,
-  missing `RGSX.sh`) rejected before any files are written
+- GDL install: download of the GitHub archive URL and the override variables,
+  unpack of only `ports/GDL` and `ports/images/GDL.png` (repo README, gamelist,
+  video, other ports, Windows files skipped), file and folder modes including
+  scripts and bundled helpers, other ports/images/videos kept, gamelist entry
+  added or updated with comments and other entries kept, new gamelist created,
+  invalid gamelist left alone, update replaces the `GDL` folder and image
+  without duplicate entries, failed update keeps the old install, and bad
+  archives (HTTP error, not a tar.gz, unsafe path, link, missing `GDL.sh`)
+  rejected before any files are written
 - SkyDisc direct install: archive download without any `install.sh` request,
   file copy and modes, old files replaced, BIOS cleanup helper, theme-agnostic
   logo copies in fake Carbon, Clean UI and Night Sky theme folders (SVG and
@@ -471,7 +472,7 @@ The tests cover:
   download error and bad archive, port launcher starts the app, CLI
   `--add-repo`, `--remove-repo` and `--remove-addon`
 - UI: category headers, keyboard, gamepad hat/axis/buttons, mouse, scrolling
-  with mouse wheel and keyboard, installing a repo card and the RGSX card,
+  with mouse wheel and keyboard, installing a repo card and the GDL card,
   busy state ignores input, done and error dialogs, badges refresh after
   install, SkyDisc removal with the Remove button and confirmation dialog,
   keyboard Delete and gamepad X, cancel with keys, gamepad and mouse, remove
@@ -524,13 +525,14 @@ The tests cover:
   installed Sunset copy: output `Removed SkyDisc.`, and the SkyDisc files,
   service file, system config and `roms/skydisc` folder were gone. Off
   Batocera the service step was skipped.
-- The real RGSX release ZIP (`v2.7.2.0`, `RGSX_full_latest.zip`) downloaded
-  from the official URL, then installed into a test userdata on WSL: 318 files
-  unpacked under `roms/ports` in about 2 seconds, `RGSX/RGSX.sh` mode 755,
-  `images/RGSX.png` and `videos/RGSX.mp4` in place, `windows/` not extracted,
-  existing Sunset port and image kept, `gamelist.xml` got the RGSX entry next
-  to Sunset, and a second install removed a stale file from `RGSX/` without a
-  duplicate gamelist entry.
+- The real GDL GitHub archive
+  (`https://codeload.github.com/theskysanctum/GDL/tar.gz/refs/heads/main`)
+  downloaded and installed into a test userdata on WSL: 38 files copied to
+  `roms/ports/GDL` in about 3 seconds, `GDL/GDL.sh` mode 755, `GDL/assets/progs/`
+  with all 7 bundled helpers present, `images/GDL.png` mode 644, the repo
+  README and gamelist not unpacked, and `gamelist.xml` got the GDL entry. A
+  second install removed a stale file from `GDL/` and updated the files without
+  a duplicate gamelist entry; staging and backup folders were removed.
 - The piped installer (`sh -s -- --userdata DIR`) against a local archive
   server, including piped uninstall, download error and bad archive.
 
@@ -549,3 +551,6 @@ The tests cover:
 - A physical gamepad.
 - The optional GitHub repo `uninstall.sh` step with a real GitHub repo or on a
   real Batocera machine. It was tested with local test archives on WSL.
+- The new GDL card pixel icon on screen, and the GDL app itself on a real
+  Batocera machine. Sunset's GDL install and update were tested on WSL with
+  the real GDL GitHub archive.
